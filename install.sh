@@ -13,6 +13,79 @@ cleanup() {
 }
 trap cleanup EXIT
 
+ensure_service_account() {
+  local SERVICE_USER="$1"
+  local SERVICE_GROUP="$2"
+  local SERVICE_GID=""
+  local SERVICE_UID=""
+
+  find_free_system_id() {
+    local USED_IDS
+    USED_IDS="$(
+      {
+        /usr/bin/dscl . -list /Users UniqueID 2>/dev/null | /usr/bin/awk '{print $2}'
+        /usr/bin/dscl . -list /Groups PrimaryGroupID 2>/dev/null | /usr/bin/awk '{print $2}'
+      } | /usr/bin/sort -u
+    )"
+    local id
+    for ((id = 399; id >= 200; id--)); do
+      if ! printf '%s\n' "$USED_IDS" | /usr/bin/grep -qx "$id"; then
+        echo "$id"
+        return 0
+      fi
+    done
+    return 1
+  }
+
+  if /usr/bin/dscl . -read "/Groups/$SERVICE_GROUP" >/dev/null 2>&1; then
+    SERVICE_GID="$(/usr/bin/dscl . -read "/Groups/$SERVICE_GROUP" PrimaryGroupID 2>/dev/null | /usr/bin/awk '{print $2}')"
+  else
+    SERVICE_GID="$(find_free_system_id)"
+    if [[ -z "$SERVICE_GID" ]]; then
+      echo "Error: failed to allocate a free system GID (200-399) for $SERVICE_GROUP." >&2
+      exit 1
+    fi
+    /usr/bin/dscl . -create "/Groups/$SERVICE_GROUP"
+    /usr/bin/dscl . -create "/Groups/$SERVICE_GROUP" PrimaryGroupID "$SERVICE_GID"
+    /usr/bin/dscl . -create "/Groups/$SERVICE_GROUP" RealName "plugawake daemon group"
+    /usr/bin/dscl . -create "/Groups/$SERVICE_GROUP" Password "*"
+  fi
+
+  if /usr/bin/dscl . -read "/Users/$SERVICE_USER" >/dev/null 2>&1; then
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" PrimaryGroupID "$SERVICE_GID"
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" UserShell /usr/bin/false
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" NFSHomeDirectory /var/empty
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" IsHidden 1
+  else
+    SERVICE_UID="$SERVICE_GID"
+    if /usr/bin/dscl . -list /Users UniqueID 2>/dev/null | /usr/bin/awk '{print $2}' | /usr/bin/grep -qx "$SERVICE_UID"; then
+      SERVICE_UID="$(find_free_system_id)"
+    fi
+    if [[ -z "$SERVICE_UID" ]]; then
+      echo "Error: failed to allocate a free system UID (200-399) for $SERVICE_USER." >&2
+      exit 1
+    fi
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER"
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" UniqueID "$SERVICE_UID"
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" PrimaryGroupID "$SERVICE_GID"
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" UserShell /usr/bin/false
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" NFSHomeDirectory /var/empty
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" RealName "plugawake daemon"
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" Password "*"
+    /usr/bin/dscl . -create "/Users/$SERVICE_USER" IsHidden 1
+  fi
+
+  local tries=0
+  while ! /usr/bin/id -u "$SERVICE_USER" >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if [[ $tries -ge 15 ]]; then
+      echo "Error: service user $SERVICE_USER did not become visible in OpenDirectory." >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+}
+
 register_app_bundle() {
   local APP_PATH="$1"
   local LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -117,9 +190,14 @@ main() {
   local REF="${PLUGAWAKE_REF:-main}"
   local BIN_DIR="/usr/local/libexec"
   local BIN_PATH="$BIN_DIR/plugawake"
+  local SERVICE_USER="_plugawake"
+  local SERVICE_GROUP="_plugawake"
+  local SUDOERS_DIR="/private/etc/sudoers.d"
+  local SUDOERS_PATH="$SUDOERS_DIR/plugawake"
   local LABEL="com.local.plugawake"
   local PLIST_PATH="/Library/LaunchDaemons/$LABEL.plist"
   local STATE_DIR="/Library/Application Support/plugawake"
+  local UPDATE_DIR="$STATE_DIR/update"
   local APP_PATH="$STATE_DIR/plugawake.app"
   local APP_CONTENTS="$APP_PATH/Contents"
   local APP_MACOS="$APP_CONTENTS/MacOS"
@@ -128,9 +206,10 @@ main() {
   local APP_INFO_PLIST="$APP_CONTENTS/Info.plist"
   local APP_ICON_PATH="$APP_RESOURCES/AppIcon.icns"
   local CONFIG_PATH="$STATE_DIR/config"
-  local HASH_PATH="$STATE_DIR/source.sha256"
-  local LOG_PATH="/var/log/plugawake.log"
-  local ERR_LOG_PATH="/var/log/plugawake.err.log"
+  local HASH_PATH="$UPDATE_DIR/source.sha256"
+  local LOG_DIR="/var/log/plugawake"
+  local LOG_PATH="$LOG_DIR/plugawake.log"
+  local ERR_LOG_PATH="$LOG_DIR/plugawake.err.log"
   local AUTO_UPDATE_RAW="${AUTO_UPDATE:-}"
   local FORCE_PROMPT="0"
 
@@ -275,13 +354,21 @@ main() {
   local APP_VERSION=""
   APP_VERSION="$("$TMP_DIR/plugawake" --version 2>/dev/null | /usr/bin/awk '{print $2}' | /usr/bin/sed 's/^v//' || true)"
   if [[ -z "$APP_VERSION" ]]; then
-    APP_VERSION="1.2.0"
+    APP_VERSION="1.3.0"
   fi
 
-  echo "[2/4] Installing app bundle, CLI symlink, and config..."
-  mkdir -p "$BIN_DIR" "$APP_MACOS" "$APP_RESOURCES"
-  chown -R root:wheel "$STATE_DIR"
-  chmod 755 "$STATE_DIR" "$APP_PATH" "$APP_CONTENTS" "$APP_MACOS" "$APP_RESOURCES"
+  echo "[2/4] Setting up least-privilege account ($SERVICE_USER), app bundle, and sudoers allowlist..."
+  launchctl bootout "system/$LABEL" 2>/dev/null || true
+  pkill -x plugawake 2>/dev/null || true
+
+  ensure_service_account "$SERVICE_USER" "$SERVICE_GROUP"
+
+  mkdir -p "$BIN_DIR" "$STATE_DIR" "$UPDATE_DIR" "$APP_MACOS" "$APP_RESOURCES" "$LOG_DIR"
+  rm -f "$STATE_DIR/source.sha256" "/var/log/plugawake.log" "/var/log/plugawake.log.1" "/var/log/plugawake.err.log"
+
+  chown root:wheel "$STATE_DIR"
+  chmod 755 "$STATE_DIR" "$APP_PATH" "$APP_CONTENTS" "$APP_MACOS" "$APP_RESOURCES" "$UPDATE_DIR" "$LOG_DIR"
+
   install -o root -g wheel -m 755 "$TMP_DIR/plugawake" "$APP_BIN_PATH"
 
   if [[ -n "$ICON_SRC" && -f "$ICON_SRC" ]]; then
@@ -322,10 +409,6 @@ EOF
   chmod 644 "$APP_INFO_PLIST"
 
   /usr/bin/codesign --force --deep --sign - "$APP_PATH" 2>/dev/null || true
-  register_app_bundle "$APP_PATH"
-
-  rm -f "$BIN_PATH" "${BIN_PATH}.new"
-  ln -s "$APP_BIN_PATH" "$BIN_PATH"
 
   cat > "$CONFIG_PATH" <<EOF
 AUTO_UPDATE=$AUTO_UPDATE_SETTING
@@ -334,8 +417,34 @@ EOF
   chmod 644 "$CONFIG_PATH"
 
   printf '%s\n' "$SRC_SHA256" > "$HASH_PATH"
-  chown root:wheel "$HASH_PATH"
   chmod 644 "$HASH_PATH"
+
+  # Keep app bundle strictly read-only to the service user unless auto-update is enabled.
+  if [[ "$AUTO_UPDATE_SETTING" == "1" ]]; then
+    chown -R "$SERVICE_USER:$SERVICE_GROUP" "$APP_PATH" "$UPDATE_DIR"
+  else
+    chown -R root:wheel "$APP_PATH" "$UPDATE_DIR"
+  fi
+  chown -R "$SERVICE_USER:$SERVICE_GROUP" "$LOG_DIR"
+
+  register_app_bundle "$APP_PATH"
+
+  rm -f "$BIN_PATH" "${BIN_PATH}.new"
+  ln -s "$APP_BIN_PATH" "$BIN_PATH"
+
+  # Install strictly-scoped sudoers allowlist (only exact pmset commands needed for clamshell sleep control).
+  local TMP_SUDOERS="$TMP_DIR/plugawake.sudoers"
+  cat > "$TMP_SUDOERS" <<EOF
+Defaults:$SERVICE_USER !requiretty, lecture=never
+$SERVICE_USER ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset sleepnow
+EOF
+  if ! /usr/sbin/visudo -cf "$TMP_SUDOERS" >/dev/null 2>&1; then
+    echo "Error: generated sudoers rule failed visudo syntax check." >&2
+    exit 1
+  fi
+  mkdir -p "$SUDOERS_DIR"
+  chmod 755 "$SUDOERS_DIR"
+  install -o root -g wheel -m 440 "$TMP_SUDOERS" "$SUDOERS_PATH"
 
   echo "[3/4] Writing LaunchDaemon to $PLIST_PATH ..."
   cat > "$PLIST_PATH" <<EOF
@@ -345,6 +454,14 @@ EOF
 <dict>
     <key>Label</key>
     <string>$LABEL</string>
+    <key>UserName</key>
+    <string>$SERVICE_USER</string>
+    <key>GroupName</key>
+    <string>$SERVICE_GROUP</string>
+    <key>WorkingDirectory</key>
+    <string>/var/empty</string>
+    <key>Umask</key>
+    <integer>18</integer>
     <key>AssociatedBundleIdentifiers</key>
     <array>
         <string>$LABEL</string>
@@ -385,8 +502,8 @@ EOF
 
   sleep 1
   echo ""
-  echo "Installed successfully!"
-  "$BIN_PATH" --status
+  echo "Installed successfully! (running as least-privilege user: $SERVICE_USER)"
+  /usr/bin/sudo -u "$SERVICE_USER" "$BIN_PATH" --status
   echo "Log file: $LOG_PATH"
   tail -n 10 "$LOG_PATH" 2>/dev/null || true
 }

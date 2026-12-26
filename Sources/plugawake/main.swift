@@ -4,7 +4,7 @@ import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 
-let appVersion = "1.2.0"
+let appVersion = "1.3.0"
 
 // MARK: - Logger (with 1 MiB self-rotation)
 
@@ -170,11 +170,11 @@ func readPowerSnapshot() -> PowerSnapshot {
 private let safeEnvironment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
 
 @discardableResult
-func runSync(_ launchPath: String, _ arguments: [String]) -> Int32 {
+func runSync(_ launchPath: String, _ arguments: [String], environment: [String: String] = safeEnvironment) -> Int32 {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: launchPath)
     task.arguments = arguments
-    task.environment = safeEnvironment
+    task.environment = environment
     task.standardOutput = FileHandle.nullDevice
     task.standardError = FileHandle.nullDevice
     do {
@@ -187,18 +187,18 @@ func runSync(_ launchPath: String, _ arguments: [String]) -> Int32 {
     }
 }
 
-func runBackground(_ launchPath: String, _ arguments: [String]) {
+func runBackground(_ launchPath: String, _ arguments: [String], environment: [String: String] = safeEnvironment) {
     DispatchQueue.global(qos: .userInitiated).async {
-        _ = runSync(launchPath, arguments)
+        _ = runSync(launchPath, arguments, environment: environment)
     }
 }
 
-func runCapture(_ launchPath: String, _ arguments: [String]) -> (status: Int32, output: String) {
+func runCapture(_ launchPath: String, _ arguments: [String], environment: [String: String] = safeEnvironment) -> (status: Int32, output: String) {
     let task = Process()
     let pipe = Pipe()
     task.executableURL = URL(fileURLWithPath: launchPath)
     task.arguments = arguments
-    task.environment = safeEnvironment
+    task.environment = environment
     task.standardOutput = pipe
     task.standardError = FileHandle.nullDevice
     do {
@@ -210,6 +210,23 @@ func runCapture(_ launchPath: String, _ arguments: [String]) -> (status: Int32, 
     } catch {
         log("Failed to execute \(launchPath) \(arguments.joined(separator: " ")): \(error)")
         return (-1, "")
+    }
+}
+
+/// Runs strictly allowlisted pmset operations (directly when root, or via non-interactive sudo when unprivileged).
+@discardableResult
+func runPmsetSync(_ arguments: [String]) -> Int32 {
+    if geteuid() == 0 {
+        return runSync("/usr/bin/pmset", arguments)
+    }
+    return runSync("/usr/bin/sudo", ["-n", "/usr/bin/pmset"] + arguments)
+}
+
+func runPmsetBackground(_ arguments: [String]) {
+    if geteuid() == 0 {
+        runBackground("/usr/bin/pmset", arguments)
+    } else {
+        runBackground("/usr/bin/sudo", ["-n", "/usr/bin/pmset"] + arguments)
     }
 }
 
@@ -248,7 +265,11 @@ final class AutoUpdater {
         let tempDir = URL(fileURLWithPath: "/tmp")
             .appendingPathComponent("plugawake.update.\(UUID().uuidString)")
         do {
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: tempDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
         } catch {
             log("Auto-update: failed to create temp directory: \(error)")
             return
@@ -261,6 +282,14 @@ final class AutoUpdater {
             }
         }
 
+        let moduleCachePath = tempDir.appendingPathComponent("ModuleCache").path
+        let isolatedEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": tempDir.path,
+            "TMPDIR": tempDir.path,
+            "CLANG_MODULE_CACHE_PATH": moduleCachePath
+        ]
+
         let srcPath = tempDir.appendingPathComponent("main.swift").path
         let dlStatus = runSync("/usr/bin/curl", [
             "-fsSL",
@@ -268,7 +297,7 @@ final class AutoUpdater {
             "--max-time", "20",
             url,
             "-o", srcPath
-        ])
+        ], environment: isolatedEnv)
         if dlStatus != 0 {
             if attempt == 1 {
                 log("Auto-update: fetch failed (exit=\(dlStatus)), retrying in 15s...")
@@ -281,7 +310,7 @@ final class AutoUpdater {
             return
         }
 
-        let shaResult = runCapture("/usr/bin/shasum", ["-a", "256", srcPath])
+        let shaResult = runCapture("/usr/bin/shasum", ["-a", "256", srcPath], environment: isolatedEnv)
         guard shaResult.status == 0,
               let remoteHash = shaResult.output.split(separator: " ").first.map(String.init),
               remoteHash.count == 64 else {
@@ -289,8 +318,12 @@ final class AutoUpdater {
             return
         }
 
-        let hashFileURL = URL(fileURLWithPath: config.stateDir).appendingPathComponent("source.sha256")
-        let currentHash = (try? String(contentsOf: hashFileURL, encoding: .utf8))?
+        let stateURL = URL(fileURLWithPath: config.stateDir)
+        let updateDirURL = stateURL.appendingPathComponent("update")
+        let hashFileURL = updateDirURL.appendingPathComponent("source.sha256")
+        let legacyHashFileURL = stateURL.appendingPathComponent("source.sha256")
+        let currentHash = ((try? String(contentsOf: hashFileURL, encoding: .utf8))
+            ?? (try? String(contentsOf: legacyHashFileURL, encoding: .utf8)))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         if currentHash == remoteHash {
@@ -299,7 +332,6 @@ final class AutoUpdater {
         }
 
         log("Auto-update: update found (\(String(remoteHash.prefix(12)))), compiling...")
-        let moduleCachePath = tempDir.appendingPathComponent("ModuleCache").path
         let builtBinPath = tempDir.appendingPathComponent("plugawake").path
         let compileStatus = runSync("/usr/bin/swiftc", [
             "-O",
@@ -308,13 +340,13 @@ final class AutoUpdater {
             "-framework", "IOKit",
             "-framework", "Foundation",
             "-o", builtBinPath
-        ])
+        ], environment: isolatedEnv)
         guard compileStatus == 0 else {
             log("Auto-update: compilation failed (exit=\(compileStatus)); keeping current version")
             return
         }
 
-        let verify = runCapture(builtBinPath, ["--version"])
+        let verify = runCapture(builtBinPath, ["--version"], environment: isolatedEnv)
         let newVersion = verify.output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard verify.status == 0, !newVersion.isEmpty else {
             log("Auto-update: compiled binary failed verification; aborting update")
@@ -325,13 +357,13 @@ final class AutoUpdater {
             ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
         let installedPath = URL(fileURLWithPath: rawInstalledPath).resolvingSymlinksInPath().path
         let stagedPath = "\(installedPath).new"
-        let installStatus = runSync("/usr/bin/install", [
-            "-o", "root", "-g", "wheel", "-m", "755",
-            builtBinPath, stagedPath
-        ])
+        let installArgs: [String] = (geteuid() == 0)
+            ? ["-o", "root", "-g", "wheel", "-m", "755", builtBinPath, stagedPath]
+            : ["-m", "755", builtBinPath, stagedPath]
+        let installStatus = runSync("/usr/bin/install", installArgs, environment: isolatedEnv)
         guard installStatus == 0,
-              runSync("/bin/mv", ["-f", stagedPath, installedPath]) == 0 else {
-            _ = runSync("/bin/rm", ["-f", stagedPath])
+              runSync("/bin/mv", ["-f", stagedPath, installedPath], environment: isolatedEnv) == 0 else {
+            _ = runSync("/bin/rm", ["-f", stagedPath], environment: isolatedEnv)
             log("Auto-update: failed to replace \(installedPath); keeping current version")
             return
         }
@@ -342,20 +374,23 @@ final class AutoUpdater {
             }
             let infoPlistPath = appBundleURL.appendingPathComponent("Contents/Info.plist").path
             if let v = versionNumber, !v.isEmpty, FileManager.default.fileExists(atPath: infoPlistPath) {
-                _ = runSync("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleShortVersionString \(v)", infoPlistPath])
-                _ = runSync("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleVersion \(v)", infoPlistPath])
+                _ = runSync("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleShortVersionString \(v)", infoPlistPath], environment: isolatedEnv)
+                _ = runSync("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleVersion \(v)", infoPlistPath], environment: isolatedEnv)
             }
-            _ = runSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", appBundleURL.path])
+            _ = runSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", appBundleURL.path], environment: isolatedEnv)
             _ = runSync(
                 "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-                ["-f", appBundleURL.path]
+                ["-f", appBundleURL.path],
+                environment: isolatedEnv
             )
         }
 
-        try? FileManager.default.createDirectory(atPath: config.stateDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: updateDirURL, withIntermediateDirectories: true)
         try? "\(remoteHash)\n".write(to: hashFileURL, atomically: true, encoding: .utf8)
-        _ = runSync("/usr/sbin/chown", ["root:wheel", hashFileURL.path])
-        _ = runSync("/bin/chmod", ["644", hashFileURL.path])
+        if geteuid() == 0 {
+            _ = runSync("/usr/sbin/chown", ["root:wheel", hashFileURL.path], environment: isolatedEnv)
+        }
+        _ = runSync("/bin/chmod", ["644", hashFileURL.path], environment: isolatedEnv)
 
         // Explicitly remove tempDir before execv since defer does not run when execv succeeds.
         shouldCleanupTempDir = false
@@ -411,7 +446,7 @@ final class PowerController {
 
     func start() {
         let snap = readPowerSnapshot()
-        log("Starting plugawake v\(appVersion) (onAC=\(snap.onAC), watts=\(snap.adapterWatts.map(String.init) ?? "n/a"), battery=\(snap.batteryPercent.map { "\($0)%" } ?? "n/a"), lidClosed=\(snap.lidClosed), debounce=\(batteryDebounceSeconds)s, autoUpdate=\(autoUpdateConfig.enabled))")
+        log("Starting plugawake v\(appVersion) (uid=\(geteuid()), onAC=\(snap.onAC), watts=\(snap.adapterWatts.map(String.init) ?? "n/a"), battery=\(snap.batteryPercent.map { "\($0)%" } ?? "n/a"), lidClosed=\(snap.lidClosed), debounce=\(batteryDebounceSeconds)s, autoUpdate=\(autoUpdateConfig.enabled))")
         if snap.shouldStayAwake {
             enableACKeepAwake(promoteWake: false, forceSync: true, reason: "startup")
         } else {
@@ -489,7 +524,7 @@ final class PowerController {
             return true
         }
         let value = disable ? "1" : "0"
-        let status = runSync("/usr/bin/pmset", ["-a", "disablesleep", value])
+        let status = runPmsetSync(["-a", "disablesleep", value])
         if status == 0 {
             sleepDisabled = disable
             log("pmset -a disablesleep \(value) succeeded (reason=\(reason))")
@@ -545,7 +580,7 @@ final class PowerController {
             let ok = self.setSleepDisabled(false, forceSync: true, reason: "battery-confirmed")
             if ok && allowImmediateLidSleep && snap.lidClosed {
                 log("On battery with lid closed; triggering pmset sleepnow")
-                runBackground("/usr/bin/pmset", ["sleepnow"])
+                runPmsetBackground(["sleepnow"])
             }
         }
     }
@@ -669,7 +704,7 @@ final class PowerController {
             self?.batteryDebounceTimer?.invalidate()
             self?.cancelWakeRecheckTimers()
             self?.releasePreventSleepAssertion()
-            _ = runSync("/usr/bin/pmset", ["-a", "disablesleep", "0"])
+            _ = runPmsetSync(["-a", "disablesleep", "0"])
             exit(0)
         }
 

@@ -14,6 +14,7 @@
 - **使用电池：** 正常休眠省电。合盖状态下拔掉电源，经过 **5 秒防抖**（过滤 USB-PD 握手抖动）后自动恢复 `disablesleep 0` 并触发 `pmset sleepnow` 立即休眠，直接装包不发热。
 - **零轮询（`~0%` CPU）：** 纯 `IOKit` 事件回调驱动，兼容 80% 充电上限与外接显示器，日志满 `1 MiB` 自动轮转。
 - **可选启动自动更新：** 首次安装时弹出 macOS 原生对话框询问是否开启；选择「是」后，每次启动守护进程都会异步检查 GitHub 源码 SHA-256 变更，自动编译校验并原地无缝重启（断网不阻塞启动）。
+- **最小权限运行：** 守护进程以独立的隐藏无登录系统账号 `_plugawake`（`/usr/bin/false`、`/var/empty`）运行而非 `root`，无法读取 `root` 或个人用户文件；通过 `/private/etc/sudoers.d/plugawake` 仅精确放行 3 条 `pmset` 命令（`disablesleep 0`、`disablesleep 1`、`sleepnow`，无通配符）。关闭自动更新时 `plugawake.app` 归属 `root`（对守护进程只读）。
 - **开机自启与后台图标：** 作为系统级 `LaunchDaemon` 开机自动启动（不在菜单栏或程序坞驻留图标），封装为无界面 `plugawake.app` Bundle 并内嵌自定义 macOS 图标，供安装弹窗及「系统设置 → 通用 → 登录项与扩展」识别。
 
 ## 环境要求
@@ -39,12 +40,12 @@ curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/install.sh
 
 ```bash
 /usr/local/libexec/plugawake --status
-tail -f /var/log/plugawake.log
+tail -f /var/log/plugawake/plugawake.log
 ```
 
 ### 彻底卸载（无残留）
 
-停止并注销守护进程，清理可执行文件、plist、日志及空目录，恢复系统默认 `pmset -a disablesleep 0` 并自动校验无残留：
+停止并注销守护进程，清理应用 Bundle、软链接、sudoers 规则、`_plugawake` 系统账号、plist、日志及空目录，恢复系统默认 `pmset -a disablesleep 0` 并自动校验无残留：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/uninstall.sh | sudo bash
