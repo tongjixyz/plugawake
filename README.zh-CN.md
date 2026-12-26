@@ -13,42 +13,30 @@
 - **接通电源（AC / Type-C 供电显示器）：** 开启 `disablesleep 1` + `PreventSystemSleep` 拦截合盖休眠。即使在合盖休眠状态下插上电源，也会自动转为完全唤醒（`FullWake`），保证 Wi-Fi、Tailscale/VPN 与远程服务持续在线。
 - **使用电池：** 正常休眠省电。合盖状态下拔掉电源，经过 **5 秒防抖**（过滤 USB-PD 握手抖动）后自动恢复 `disablesleep 0` 并触发 `pmset sleepnow` 立即休眠，直接装包不发热。
 - **零轮询（`~0%` CPU）：** 纯 `IOKit` 事件回调驱动，兼容 80% 充电上限与外接显示器，日志满 `1 MiB` 自动轮转。
-- **可选启动自动更新：** 首次安装时弹出 macOS 原生对话框询问是否开启；选择「是」后，每次启动守护进程都会异步检查 GitHub 源码 SHA-256 变更，自动编译校验并原地无缝重启（断网不阻塞启动）。
+- **云端预编译通用包与可选自动更新：** 由 GitHub Actions 自动构建 `arm64 + x86_64` Universal 预编译包，**无需安装 Xcode Command Line Tools，也无需本机编译**，约 1–2 秒极速完成安装。开启自动更新后，每次启动异步校验 GitHub Releases SHA-256 并原地无缝升级（断网不阻塞启动）。
 - **最小权限运行：** 守护进程以独立的隐藏无登录系统账号 `_plugawake`（`/usr/bin/false`、`/var/empty`）运行而非 `root`，无法读取 `root` 或个人用户文件；通过 `/private/etc/sudoers.d/plugawake` 仅精确放行 3 条 `pmset` 命令（`disablesleep 0`、`disablesleep 1`、`sleepnow`，无通配符）。关闭自动更新时 `plugawake.app` 归属 `root`（对守护进程只读）。
 - **开机自启与后台图标：** 作为系统级 `LaunchDaemon` 开机自动启动（不在菜单栏或程序坞驻留图标），封装为无界面 `plugawake.app` Bundle 并内嵌自定义 macOS 图标，供安装弹窗及「系统设置 → 通用 → 登录项与扩展」识别。
 
 ## 环境要求
 
-- macOS 12.0+（Apple Silicon 及 Intel）
-- Xcode Command Line Tools（`xcode-select --install`）
+- macOS 12.0+（Apple Silicon 及 Intel，无需安装 Xcode Command Line Tools）
 
 ## 使用方法
 
-### 安装
+### 安装 / 更改自动更新 / 彻底卸载（一条命令搞定）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/plugawake.sh | sudo bash
 ```
 
-首次安装时会弹出 macOS 原生窗口询问是否开启「每次启动自动更新」（无图形界面的 SSH 环境会自动降级为终端提问），选择会保存在 `/Library/Application Support/plugawake/config`，后续重装不再重复弹窗。如需重新修改自动更新开关，可运行：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/install.sh | sudo bash -s -- --prompt-auto-update
-```
+- **首次运行（未安装）：** 弹出 macOS 原生窗口（SSH 环境下自动降级为终端菜单），可直接安装并选择是否开启「每次启动自动更新」。
+- **再次运行（已安装）：** 自动识别当前版本与自动更新状态，可一键选择 **「更新 / 更改自动更新」** 或 **「彻底卸载」**（卸载会清理 `_plugawake` 系统账号、sudoers 规则、App Bundle、plist、日志，并恢复 `pmset -a disablesleep 0` 且自动校验零残留）。
 
 ### 查看状态与日志
 
 ```bash
 /usr/local/libexec/plugawake --status
 tail -f /var/log/plugawake/plugawake.log
-```
-
-### 彻底卸载（无残留）
-
-停止并注销守护进程，清理应用 Bundle、软链接、sudoers 规则、`_plugawake` 系统账号、plist、日志及空目录，恢复系统默认 `pmset -a disablesleep 0` 并自动校验无残留：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/uninstall.sh | sudo bash
 ```
 
 ## 注意事项

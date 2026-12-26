@@ -1,0 +1,90 @@
+name: Build and Release Universal Binary
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Sources/**"
+      - "Assets/**"
+      - "Package.swift"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-universal
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract version
+        id: version
+        run: |
+          APP_VERSION="$(sed -n 's/^let appVersion = "\(.*\)"/\1/p' Sources/plugawake/main.swift | head -n 1)"
+          if [[ -z "$APP_VERSION" ]]; then
+            echo "Failed to extract appVersion from Sources/plugawake/main.swift" >&2
+            exit 1
+          fi
+          echo "version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected plugawake v$APP_VERSION"
+
+      - name: Compile Universal binary (arm64 + x86_64, macOS 12.0+)
+        run: |
+          mkdir -p build stage dist
+          /usr/bin/swiftc -O -target arm64-apple-macos12.0 \
+            Sources/plugawake/main.swift \
+            -framework IOKit -framework Foundation \
+            -o build/plugawake-arm64
+          /usr/bin/swiftc -O -target x86_64-apple-macos12.0 \
+            Sources/plugawake/main.swift \
+            -framework IOKit -framework Foundation \
+            -o build/plugawake-x86_64
+
+          /usr/bin/lipo -create build/plugawake-arm64 build/plugawake-x86_64 -output stage/plugawake
+          /usr/bin/strip -x stage/plugawake
+          /usr/bin/codesign --force --sign - stage/plugawake
+
+      - name: Verify Universal binary
+        run: |
+          file stage/plugawake
+          /usr/bin/vtool -show-build stage/plugawake
+          /usr/bin/codesign --verify --strict --verbose=2 stage/plugawake
+          ./stage/plugawake --version
+
+      - name: Package tarball and SHA-256 checksum
+        run: |
+          cp Assets/AppIcon.icns stage/AppIcon.icns
+          COPYFILE_DISABLE=1 tar -czf dist/plugawake-macos-universal.tar.gz -C stage plugawake AppIcon.icns
+          (cd dist && /usr/bin/shasum -a 256 plugawake-macos-universal.tar.gz > plugawake-macos-universal.sha256)
+          ls -lh dist/
+          cat dist/plugawake-macos-universal.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/plugawake-macos-universal.tar.gz \
+              dist/plugawake-macos-universal.sha256 \
+              --clobber
+            gh release edit "$TAG" --latest
+          else
+            gh release create "$TAG" \
+              dist/plugawake-macos-universal.tar.gz \
+              dist/plugawake-macos-universal.sha256 \
+              --title "plugawake v$VERSION" \
+              --generate-notes \
+              --latest
+          fi

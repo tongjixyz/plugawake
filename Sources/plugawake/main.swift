@@ -4,7 +4,7 @@ import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 
-let appVersion = "1.3.0"
+let appVersion = "2.0.0"
 
 // MARK: - Logger (with 1 MiB self-rotation)
 
@@ -261,7 +261,6 @@ final class AutoUpdater {
     }
 
     private func runCheck(attempt: Int) {
-        let url = "https://raw.githubusercontent.com/\(config.repo)/\(config.ref)/Sources/plugawake/main.swift"
         let tempDir = URL(fileURLWithPath: "/tmp")
             .appendingPathComponent("plugawake.update.\(UUID().uuidString)")
         do {
@@ -282,7 +281,14 @@ final class AutoUpdater {
             }
         }
 
-        let moduleCachePath = tempDir.appendingPathComponent("ModuleCache").path
+        let stateURL = URL(fileURLWithPath: config.stateDir)
+        let updateDirURL = stateURL.appendingPathComponent("update")
+        let persistentCachePath = updateDirURL.appendingPathComponent("ModuleCache").path
+        let fallbackCachePath = tempDir.appendingPathComponent("ModuleCache").path
+        let moduleCachePath = (try? FileManager.default.createDirectory(atPath: persistentCachePath, withIntermediateDirectories: true)) != nil
+            ? persistentCachePath
+            : fallbackCachePath
+
         let isolatedEnv: [String: String] = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": tempDir.path,
@@ -290,6 +296,158 @@ final class AutoUpdater {
             "CLANG_MODULE_CACHE_PATH": moduleCachePath
         ]
 
+        // Prefer prebuilt Universal binary from GitHub Releases on default branch (no swiftc required).
+        if config.ref == "main" {
+            let releaseResult = tryPrebuiltReleaseUpdate(
+                tempDir: tempDir,
+                updateDirURL: updateDirURL,
+                isolatedEnv: isolatedEnv,
+                shouldCleanupTempDir: &shouldCleanupTempDir
+            )
+            switch releaseResult {
+            case .upToDate, .restarting:
+                return
+            case .networkFailed(let status):
+                if attempt == 1 {
+                    log("Auto-update: release check failed (exit=\(status)), retrying in 15s...")
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0) { [weak self] in
+                        self?.runCheck(attempt: 2)
+                    }
+                    return
+                }
+                log("Auto-update: release check failed (exit=\(status)); continuing with current version")
+                return
+            case .unavailable:
+                if !FileManager.default.isExecutableFile(atPath: "/usr/bin/swiftc") {
+                    log("Auto-update: prebuilt release unavailable and swiftc not installed; keeping current version")
+                    return
+                }
+                log("Auto-update: prebuilt release unavailable, falling back to source check...")
+            }
+        }
+
+        runSourceFallbackUpdate(
+            attempt: attempt,
+            tempDir: tempDir,
+            stateURL: stateURL,
+            updateDirURL: updateDirURL,
+            moduleCachePath: moduleCachePath,
+            isolatedEnv: isolatedEnv,
+            shouldCleanupTempDir: &shouldCleanupTempDir
+        )
+    }
+
+    private enum ReleaseUpdateResult {
+        case upToDate
+        case restarting
+        case unavailable
+        case networkFailed(Int32)
+    }
+
+    private func tryPrebuiltReleaseUpdate(
+        tempDir: URL,
+        updateDirURL: URL,
+        isolatedEnv: [String: String],
+        shouldCleanupTempDir: inout Bool
+    ) -> ReleaseUpdateResult {
+        let baseURL = "https://github.com/\(config.repo)/releases/latest/download"
+        let shaURL = "\(baseURL)/plugawake-macos-universal.sha256"
+        let shaFilePath = tempDir.appendingPathComponent("release.sha256").path
+
+        let shaStatus = runSync("/usr/bin/curl", [
+            "-fsSL",
+            "--connect-timeout", "8",
+            "--max-time", "15",
+            shaURL,
+            "-o", shaFilePath
+        ], environment: isolatedEnv)
+        if shaStatus != 0 {
+            // curl exit 22 indicates HTTP >= 400 (e.g., 404 when no release asset exists yet).
+            return shaStatus == 22 ? .unavailable : .networkFailed(shaStatus)
+        }
+
+        guard let shaContent = try? String(contentsOfFile: shaFilePath, encoding: .utf8),
+              let remoteHash = shaContent.split(whereSeparator: { $0.isWhitespace }).first.map(String.init),
+              remoteHash.count == 64 else {
+            log("Auto-update: invalid release SHA-256 format")
+            return .unavailable
+        }
+
+        let localReleaseHashURL = updateDirURL.appendingPathComponent("release.sha256")
+        let currentHash = (try? String(contentsOf: localReleaseHashURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if currentHash == remoteHash {
+            log("Auto-update: already up to date (release \(String(remoteHash.prefix(12))))")
+            return .upToDate
+        }
+
+        log("Auto-update: prebuilt release found (\(String(remoteHash.prefix(12)))), downloading...")
+        let tarURL = "\(baseURL)/plugawake-macos-universal.tar.gz"
+        let tarPath = tempDir.appendingPathComponent("plugawake-macos-universal.tar.gz").path
+        let tarStatus = runSync("/usr/bin/curl", [
+            "-fsSL",
+            "--connect-timeout", "8",
+            "--max-time", "30",
+            tarURL,
+            "-o", tarPath
+        ], environment: isolatedEnv)
+        guard tarStatus == 0 else {
+            return .networkFailed(tarStatus)
+        }
+
+        let actualSha = runCapture("/usr/bin/shasum", ["-a", "256", tarPath], environment: isolatedEnv)
+        guard actualSha.status == 0,
+              let downloadedHash = actualSha.output.split(separator: " ").first.map(String.init),
+              downloadedHash == remoteHash else {
+            log("Auto-update: release SHA-256 mismatch; aborting update")
+            return .upToDate
+        }
+
+        let extractDir = tempDir.appendingPathComponent("extract")
+        try? FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        guard runSync("/usr/bin/tar", ["-xzf", tarPath, "-C", extractDir.path], environment: isolatedEnv) == 0 else {
+            log("Auto-update: failed to extract release archive; keeping current version")
+            return .upToDate
+        }
+
+        let extractedBin = extractDir.appendingPathComponent("plugawake").path
+        let extractedIcon = extractDir.appendingPathComponent("AppIcon.icns").path
+        guard FileManager.default.fileExists(atPath: extractedBin) else {
+            log("Auto-update: release archive missing plugawake binary; keeping current version")
+            return .upToDate
+        }
+
+        _ = runSync("/bin/chmod", ["755", extractedBin], environment: isolatedEnv)
+        _ = runSync("/usr/bin/xattr", ["-d", "com.apple.quarantine", extractedBin], environment: isolatedEnv)
+        _ = runSync("/usr/bin/codesign", ["--force", "--sign", "-", extractedBin], environment: isolatedEnv)
+
+        let iconToInstall = FileManager.default.fileExists(atPath: extractedIcon) ? extractedIcon : nil
+        if installAndRestart(
+            candidateBinPath: extractedBin,
+            candidateIconPath: iconToInstall,
+            hashFileURL: localReleaseHashURL,
+            newHash: remoteHash,
+            updateDirURL: updateDirURL,
+            tempDir: tempDir,
+            isolatedEnv: isolatedEnv,
+            shouldCleanupTempDir: &shouldCleanupTempDir
+        ) {
+            return .restarting
+        }
+        return .upToDate
+    }
+
+    private func runSourceFallbackUpdate(
+        attempt: Int,
+        tempDir: URL,
+        stateURL: URL,
+        updateDirURL: URL,
+        moduleCachePath: String,
+        isolatedEnv: [String: String],
+        shouldCleanupTempDir: inout Bool
+    ) {
+        let url = "https://raw.githubusercontent.com/\(config.repo)/\(config.ref)/Sources/plugawake/main.swift"
         let srcPath = tempDir.appendingPathComponent("main.swift").path
         let dlStatus = runSync("/usr/bin/curl", [
             "-fsSL",
@@ -300,12 +458,12 @@ final class AutoUpdater {
         ], environment: isolatedEnv)
         if dlStatus != 0 {
             if attempt == 1 {
-                log("Auto-update: fetch failed (exit=\(dlStatus)), retrying in 15s...")
+                log("Auto-update: source fetch failed (exit=\(dlStatus)), retrying in 15s...")
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0) { [weak self] in
                     self?.runCheck(attempt: 2)
                 }
             } else {
-                log("Auto-update: fetch failed (exit=\(dlStatus)); continuing with current version")
+                log("Auto-update: source fetch failed (exit=\(dlStatus)); continuing with current version")
             }
             return
         }
@@ -318,8 +476,6 @@ final class AutoUpdater {
             return
         }
 
-        let stateURL = URL(fileURLWithPath: config.stateDir)
-        let updateDirURL = stateURL.appendingPathComponent("update")
         let hashFileURL = updateDirURL.appendingPathComponent("source.sha256")
         let legacyHashFileURL = stateURL.appendingPathComponent("source.sha256")
         let currentHash = ((try? String(contentsOf: hashFileURL, encoding: .utf8))
@@ -327,11 +483,11 @@ final class AutoUpdater {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         if currentHash == remoteHash {
-            log("Auto-update: already up to date (\(String(remoteHash.prefix(12))))")
+            log("Auto-update: already up to date (source \(String(remoteHash.prefix(12))))")
             return
         }
 
-        log("Auto-update: update found (\(String(remoteHash.prefix(12)))), compiling...")
+        log("Auto-update: source update found (\(String(remoteHash.prefix(12)))), compiling...")
         let builtBinPath = tempDir.appendingPathComponent("plugawake").path
         let compileStatus = runSync("/usr/bin/swiftc", [
             "-O",
@@ -346,11 +502,33 @@ final class AutoUpdater {
             return
         }
 
-        let verify = runCapture(builtBinPath, ["--version"], environment: isolatedEnv)
+        _ = installAndRestart(
+            candidateBinPath: builtBinPath,
+            candidateIconPath: nil,
+            hashFileURL: hashFileURL,
+            newHash: remoteHash,
+            updateDirURL: updateDirURL,
+            tempDir: tempDir,
+            isolatedEnv: isolatedEnv,
+            shouldCleanupTempDir: &shouldCleanupTempDir
+        )
+    }
+
+    private func installAndRestart(
+        candidateBinPath: String,
+        candidateIconPath: String?,
+        hashFileURL: URL,
+        newHash: String,
+        updateDirURL: URL,
+        tempDir: URL,
+        isolatedEnv: [String: String],
+        shouldCleanupTempDir: inout Bool
+    ) -> Bool {
+        let verify = runCapture(candidateBinPath, ["--version"], environment: isolatedEnv)
         let newVersion = verify.output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard verify.status == 0, !newVersion.isEmpty else {
-            log("Auto-update: compiled binary failed verification; aborting update")
-            return
+            log("Auto-update: candidate binary failed verification; aborting update")
+            return false
         }
 
         let rawInstalledPath = Bundle.main.executablePath
@@ -358,17 +536,24 @@ final class AutoUpdater {
         let installedPath = URL(fileURLWithPath: rawInstalledPath).resolvingSymlinksInPath().path
         let stagedPath = "\(installedPath).new"
         let installArgs: [String] = (geteuid() == 0)
-            ? ["-o", "root", "-g", "wheel", "-m", "755", builtBinPath, stagedPath]
-            : ["-m", "755", builtBinPath, stagedPath]
+            ? ["-o", "root", "-g", "wheel", "-m", "755", candidateBinPath, stagedPath]
+            : ["-m", "755", candidateBinPath, stagedPath]
         let installStatus = runSync("/usr/bin/install", installArgs, environment: isolatedEnv)
         guard installStatus == 0,
               runSync("/bin/mv", ["-f", stagedPath, installedPath], environment: isolatedEnv) == 0 else {
             _ = runSync("/bin/rm", ["-f", stagedPath], environment: isolatedEnv)
             log("Auto-update: failed to replace \(installedPath); keeping current version")
-            return
+            return false
         }
 
         if let appBundleURL = findEnclosingAppBundle(for: installedPath) {
+            if let iconSrc = candidateIconPath {
+                let iconDest = appBundleURL.appendingPathComponent("Contents/Resources/AppIcon.icns").path
+                let iconArgs: [String] = (geteuid() == 0)
+                    ? ["-o", "root", "-g", "wheel", "-m", "644", iconSrc, iconDest]
+                    : ["-m", "644", iconSrc, iconDest]
+                _ = runSync("/usr/bin/install", iconArgs, environment: isolatedEnv)
+            }
             let versionNumber = newVersion.split(separator: " ").last.map {
                 $0.hasPrefix("v") ? String($0.dropFirst()) : String($0)
             }
@@ -386,7 +571,7 @@ final class AutoUpdater {
         }
 
         try? FileManager.default.createDirectory(at: updateDirURL, withIntermediateDirectories: true)
-        try? "\(remoteHash)\n".write(to: hashFileURL, atomically: true, encoding: .utf8)
+        try? "\(newHash)\n".write(to: hashFileURL, atomically: true, encoding: .utf8)
         if geteuid() == 0 {
             _ = runSync("/usr/sbin/chown", ["root:wheel", hashFileURL.path], environment: isolatedEnv)
         }
@@ -396,7 +581,7 @@ final class AutoUpdater {
         shouldCleanupTempDir = false
         try? FileManager.default.removeItem(at: tempDir)
 
-        log("Auto-update: updated to \(newVersion) (\(String(remoteHash.prefix(12)))), restarting in place...")
+        log("Auto-update: updated to \(newVersion) (\(String(newHash.prefix(12)))), restarting in place...")
         DispatchQueue.main.async { [weak self] in
             self?.prepareForExec()
             _ = setenv("PLUGAWAKE_SKIP_UPDATE", "1", 1)
@@ -408,6 +593,7 @@ final class AutoUpdater {
             log("Auto-update: execv failed (errno=\(errno)); exiting for launchd restart")
             exit(0)
         }
+        return true
     }
 
     private func findEnclosingAppBundle(for executablePath: String) -> URL? {
