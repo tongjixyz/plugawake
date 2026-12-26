@@ -20,10 +20,10 @@
 ### 安装
 
 ```bash
-sudo ./install.sh
+curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/install.sh | sudo bash
 ```
 
-*（可选自定义拔电防抖秒数：`sudo DEBOUNCE_SECONDS=8 ./install.sh`）*
+*（可选自定义拔电防抖秒数：`curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/install.sh | sudo env DEBOUNCE_SECONDS=8 bash`）*
 
 ### 查看状态与日志
 
@@ -37,7 +37,7 @@ tail -f /var/log/ac-keepawake.log
 停止并注销守护进程，清理可执行文件、plist、日志及空目录，恢复系统默认 `pmset -a disablesleep 0` 并自动校验无残留：
 
 ```bash
-sudo ./uninstall.sh
+curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/uninstall.sh | sudo bash
 ```
 
 ## 注意事项

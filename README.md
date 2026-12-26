@@ -20,10 +20,10 @@ Lightweight macOS `LaunchDaemon` (`Swift` + `IOKit`) that keeps your MacBook **a
 ### Install
 
 ```bash
-sudo ./install.sh
+curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/install.sh | sudo bash
 ```
 
-*(Optional custom unplug debounce: `sudo DEBOUNCE_SECONDS=8 ./install.sh`)*
+*(Optional custom unplug debounce: `curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/install.sh | sudo env DEBOUNCE_SECONDS=8 bash`)*
 
 ### Check Status & Logs
 
@@ -37,7 +37,7 @@ tail -f /var/log/ac-keepawake.log
 Stops the daemon, removes the binary, plist, logs, and empty directories, and restores `pmset -a disablesleep 0`:
 
 ```bash
-sudo ./uninstall.sh
+curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/uninstall.sh | sudo bash
 ```
 
 ## Notes
