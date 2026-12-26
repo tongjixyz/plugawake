@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "ac-keepawake",
+    name: "plugawake",
     platforms: [
         .macOS(.v12)
     ],
     products: [
-        .executable(name: "ac-keepawake", targets: ["ac-keepawake"])
+        .executable(name: "plugawake", targets: ["plugawake"])
     ],
     targets: [
         .executableTarget(
-            name: "ac-keepawake",
-            path: "Sources/ac-keepawake",
+            name: "plugawake",
+            path: "Sources/plugawake",
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("Foundation")

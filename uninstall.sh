@@ -2,14 +2,14 @@
 set -euo pipefail
 
 main() {
-  local REPO="${AC_KEEPAWAKE_REPO:-tongjixyz/ac-keepawake}"
-  local REF="${AC_KEEPAWAKE_REF:-main}"
+  local REPO="${PLUGAWAKE_REPO:-tongjixyz/plugawake}"
+  local REF="${PLUGAWAKE_REF:-main}"
   local BIN_DIR="/usr/local/libexec"
-  local BIN_PATH="$BIN_DIR/ac-keepawake"
-  local LABEL="com.local.ac-keepawake"
+  local BIN_PATH="$BIN_DIR/plugawake"
+  local LABEL="com.local.plugawake"
   local PLIST_PATH="/Library/LaunchDaemons/$LABEL.plist"
-  local LOG_PATH="/var/log/ac-keepawake.log"
-  local ERR_LOG_PATH="/var/log/ac-keepawake.err.log"
+  local LOG_PATH="/var/log/plugawake.log"
+  local ERR_LOG_PATH="/var/log/plugawake.err.log"
 
   if [[ $EUID -ne 0 ]]; then
     if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
@@ -23,7 +23,7 @@ main() {
   echo "[1/4] Stopping daemon and any running instances..."
   launchctl bootout "system/$LABEL" 2>/dev/null || true
   launchctl remove "$LABEL" 2>/dev/null || true
-  pkill -x ac-keepawake 2>/dev/null || true
+  pkill -x plugawake 2>/dev/null || true
 
   echo "[2/4] Removing binary, LaunchDaemon plist, logs, and temp files..."
   rm -f \
@@ -32,7 +32,7 @@ main() {
     "$LOG_PATH" \
     "${LOG_PATH}.1" \
     "$ERR_LOG_PATH"
-  rm -rf /tmp/ac-keepawake.build.* 2>/dev/null || true
+  rm -rf /tmp/plugawake.build.* 2>/dev/null || true
   rmdir "$BIN_DIR" 2>/dev/null || true
 
   echo "[3/4] Restoring default macOS sleep settings..."
@@ -50,8 +50,8 @@ main() {
     echo "Warning: launchd job still registered: system/$LABEL" >&2
     RESIDUE=1
   fi
-  if pgrep -x ac-keepawake >/dev/null 2>&1; then
-    echo "Warning: ac-keepawake process still running" >&2
+  if pgrep -x plugawake >/dev/null 2>&1; then
+    echo "Warning: plugawake process still running" >&2
     RESIDUE=1
   fi
 

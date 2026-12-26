@@ -1,4 +1,4 @@
-# ac-keepawake
+# plugawake
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -20,16 +20,16 @@ Lightweight macOS `LaunchDaemon` (`Swift` + `IOKit`) that keeps your MacBook **a
 ### Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/install.sh | sudo bash
 ```
 
-*(Optional custom unplug debounce: `curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/install.sh | sudo env DEBOUNCE_SECONDS=8 bash`)*
+*(Optional custom unplug debounce: `curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/install.sh | sudo env DEBOUNCE_SECONDS=8 bash`)*
 
 ### Check Status & Logs
 
 ```bash
-/usr/local/libexec/ac-keepawake --status
-tail -f /var/log/ac-keepawake.log
+/usr/local/libexec/plugawake --status
+tail -f /var/log/plugawake.log
 ```
 
 ### Uninstall (Clean Removal)
@@ -37,7 +37,7 @@ tail -f /var/log/ac-keepawake.log
 Stops the daemon, removes the binary, plist, logs, and empty directories, and restores `pmset -a disablesleep 0`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tongjixyz/ac-keepawake/main/uninstall.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/uninstall.sh | sudo bash
 ```
 
 ## Notes

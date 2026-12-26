@@ -215,7 +215,7 @@ final class PowerController {
 
     func start() {
         let snap = readPowerSnapshot()
-        log("Starting ac-keepawake v\(appVersion) (onAC=\(snap.onAC), watts=\(snap.adapterWatts.map(String.init) ?? "n/a"), battery=\(snap.batteryPercent.map { "\($0)%" } ?? "n/a"), lidClosed=\(snap.lidClosed), debounce=\(batteryDebounceSeconds)s)")
+        log("Starting plugawake v\(appVersion) (onAC=\(snap.onAC), watts=\(snap.adapterWatts.map(String.init) ?? "n/a"), battery=\(snap.batteryPercent.map { "\($0)%" } ?? "n/a"), lidClosed=\(snap.lidClosed), debounce=\(batteryDebounceSeconds)s)")
         if snap.shouldStayAwake {
             enableACKeepAwake(promoteWake: false, forceSync: true, reason: "startup")
         } else {
@@ -236,7 +236,7 @@ final class PowerController {
         let result = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventSystemSleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            "ac-keepawake: stay awake on AC power" as CFString,
+            "plugawake: stay awake on AC power" as CFString,
             &id
         )
         if result == kIOReturnSuccess {
@@ -261,7 +261,7 @@ final class PowerController {
 
     private func declareUserActivity(reason: String) {
         let result = IOPMAssertionDeclareUserActivity(
-            "ac-keepawake: wake on AC power" as CFString,
+            "plugawake: wake on AC power" as CFString,
             kIOPMUserActiveLocal,
             &userActivityAssertionID
         )
@@ -479,11 +479,11 @@ final class PowerController {
 
 func printHelp() {
     print("""
-    ac-keepawake v\(appVersion)
+    plugawake v\(appVersion)
     Keep MacBooks awake (and auto-wake from clamshell sleep) on AC power, while sleeping normally on battery.
 
     USAGE:
-      ac-keepawake [OPTIONS]
+      plugawake [OPTIONS]
 
     OPTIONS:
       --status, --check      Print current power, lid, and SleepDisabled status and exit
@@ -513,7 +513,7 @@ while idx < args.count {
         printHelp()
         exit(0)
     case "--version", "-v":
-        print("ac-keepawake v\(appVersion)")
+        print("plugawake v\(appVersion)")
         exit(0)
     case "--status", "--check":
         printStatus()

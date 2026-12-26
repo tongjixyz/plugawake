@@ -10,14 +10,14 @@ cleanup() {
 trap cleanup EXIT
 
 main() {
-  local REPO="${AC_KEEPAWAKE_REPO:-tongjixyz/ac-keepawake}"
-  local REF="${AC_KEEPAWAKE_REF:-main}"
+  local REPO="${PLUGAWAKE_REPO:-tongjixyz/plugawake}"
+  local REF="${PLUGAWAKE_REF:-main}"
   local BIN_DIR="/usr/local/libexec"
-  local BIN_PATH="$BIN_DIR/ac-keepawake"
-  local LABEL="com.local.ac-keepawake"
+  local BIN_PATH="$BIN_DIR/plugawake"
+  local LABEL="com.local.plugawake"
   local PLIST_PATH="/Library/LaunchDaemons/$LABEL.plist"
-  local LOG_PATH="/var/log/ac-keepawake.log"
-  local ERR_LOG_PATH="/var/log/ac-keepawake.err.log"
+  local LOG_PATH="/var/log/plugawake.log"
+  local ERR_LOG_PATH="/var/log/plugawake.err.log"
   local DEBOUNCE_SECONDS="${DEBOUNCE_SECONDS:-5}"
 
   while [[ $# -gt 0 ]]; do
@@ -46,7 +46,7 @@ main() {
   done
 
   if [[ "$(uname -s)" != "Darwin" ]]; then
-    echo "Error: ac-keepawake only supports macOS." >&2
+    echo "Error: plugawake only supports macOS." >&2
     exit 1
   fi
 
@@ -69,35 +69,35 @@ main() {
     exit 1
   fi
 
-  TMP_DIR="$(mktemp -d /tmp/ac-keepawake.build.XXXXXX)"
+  TMP_DIR="$(mktemp -d /tmp/plugawake.build.XXXXXX)"
 
   local SRC=""
   if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
     local SCRIPT_DIR
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [[ -f "$SCRIPT_DIR/Sources/ac-keepawake/main.swift" ]]; then
-      SRC="$SCRIPT_DIR/Sources/ac-keepawake/main.swift"
+    if [[ -f "$SCRIPT_DIR/Sources/plugawake/main.swift" ]]; then
+      SRC="$SCRIPT_DIR/Sources/plugawake/main.swift"
     fi
   fi
 
   if [[ -z "$SRC" ]]; then
-    local SRC_URL="https://raw.githubusercontent.com/$REPO/$REF/Sources/ac-keepawake/main.swift"
+    local SRC_URL="https://raw.githubusercontent.com/$REPO/$REF/Sources/plugawake/main.swift"
     SRC="$TMP_DIR/main.swift"
-    echo "[1/4] Downloading and compiling ac-keepawake from $REPO@$REF..."
+    echo "[1/4] Downloading and compiling plugawake from $REPO@$REF..."
     /usr/bin/curl -fsSL "$SRC_URL" -o "$SRC"
   else
-    echo "[1/4] Compiling ac-keepawake..."
+    echo "[1/4] Compiling plugawake..."
   fi
 
   /usr/bin/swiftc -O \
     -module-cache-path "$TMP_DIR/ModuleCache" \
     "$SRC" \
     -framework IOKit -framework Foundation \
-    -o "$TMP_DIR/ac-keepawake"
+    -o "$TMP_DIR/plugawake"
 
   echo "[2/4] Installing binary to $BIN_PATH ..."
   mkdir -p "$BIN_DIR"
-  install -o root -g wheel -m 755 "$TMP_DIR/ac-keepawake" "$BIN_PATH"
+  install -o root -g wheel -m 755 "$TMP_DIR/plugawake" "$BIN_PATH"
 
   echo "[3/4] Writing LaunchDaemon to $PLIST_PATH ..."
   cat > "$PLIST_PATH" <<EOF
