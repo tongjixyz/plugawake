@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./Assets/icon.png" width="72" height="72" alt="plugawake 图标" />
+</p>
+
 # plugawake
 
 [English](./README.md) | **简体中文**
@@ -10,6 +14,7 @@
 - **使用电池：** 正常休眠省电。合盖状态下拔掉电源，经过 **5 秒防抖**（过滤 USB-PD 握手抖动）后自动恢复 `disablesleep 0` 并触发 `pmset sleepnow` 立即休眠，直接装包不发热。
 - **零轮询（`~0%` CPU）：** 纯 `IOKit` 事件回调驱动，兼容 80% 充电上限与外接显示器，日志满 `1 MiB` 自动轮转。
 - **可选启动自动更新：** 首次安装时弹出 macOS 原生对话框询问是否开启；选择「是」后，每次启动守护进程都会异步检查 GitHub 源码 SHA-256 变更，自动编译校验并原地无缝重启（断网不阻塞启动）。
+- **开机自启与后台图标：** 作为系统级 `LaunchDaemon` 开机自动启动（不在菜单栏或程序坞驻留图标），封装为无界面 `plugawake.app` Bundle 并内嵌自定义 macOS 图标，供安装弹窗及「系统设置 → 通用 → 登录项与扩展」识别。
 
 ## 环境要求
 

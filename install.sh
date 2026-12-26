@@ -2,14 +2,38 @@
 set -euo pipefail
 
 TMP_DIR=""
+DIALOG_ICON_DIR=""
 cleanup() {
   if [[ -n "${TMP_DIR:-}" ]]; then
     rm -rf "$TMP_DIR"
   fi
+  if [[ -n "${DIALOG_ICON_DIR:-}" ]]; then
+    rm -rf "$DIALOG_ICON_DIR"
+  fi
 }
 trap cleanup EXIT
 
+register_app_bundle() {
+  local APP_PATH="$1"
+  local LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [[ ! -x "$LSREGISTER" ]]; then
+    return 0
+  fi
+  "$LSREGISTER" -f "$APP_PATH" 2>/dev/null || true
+
+  local CONSOLE_USER=""
+  local CONSOLE_UID=""
+  CONSOLE_USER="$(/usr/bin/stat -f%Su /dev/console 2>/dev/null || true)"
+  if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
+    CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    if [[ -n "$CONSOLE_UID" ]]; then
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$LSREGISTER" -f "$APP_PATH" 2>/dev/null || true
+    fi
+  fi
+}
+
 prompt_auto_update() {
+  local ICON_PATH="${1:-}"
   local CONSOLE_USER=""
   local CONSOLE_UID=""
   local LOCALE=""
@@ -50,10 +74,16 @@ You can change this setting anytime by re-running the installer."
       -e 'set dialogTitle to item 2 of argv' \
       -e 'set btnNo to item 3 of argv' \
       -e 'set btnYes to item 4 of argv' \
+      -e 'set iconPath to item 5 of argv' \
       -e 'activate' \
-      -e 'display dialog dialogMsg with title dialogTitle buttons {btnNo, btnYes} default button btnYes with icon note giving up after 120' \
+      -e 'if iconPath is not "" then' \
+      -e 'try' \
+      -e 'return display dialog dialogMsg with title dialogTitle buttons {btnNo, btnYes} default button btnYes with icon (POSIX file iconPath as alias) giving up after 120' \
+      -e 'end try' \
+      -e 'end if' \
+      -e 'return display dialog dialogMsg with title dialogTitle buttons {btnNo, btnYes} default button btnYes with icon note giving up after 120' \
       -e 'end run' \
-      -- "$DIALOG_MSG" "$DIALOG_TITLE" "$BTN_NO" "$BTN_YES" 2>/dev/null)"; then
+      -- "$DIALOG_MSG" "$DIALOG_TITLE" "$BTN_NO" "$BTN_YES" "$ICON_PATH" 2>/dev/null)"; then
       if [[ "$RESULT" == *"button returned:$BTN_YES"* ]]; then
         echo "1"
         return 0
@@ -90,6 +120,13 @@ main() {
   local LABEL="com.local.plugawake"
   local PLIST_PATH="/Library/LaunchDaemons/$LABEL.plist"
   local STATE_DIR="/Library/Application Support/plugawake"
+  local APP_PATH="$STATE_DIR/plugawake.app"
+  local APP_CONTENTS="$APP_PATH/Contents"
+  local APP_MACOS="$APP_CONTENTS/MacOS"
+  local APP_RESOURCES="$APP_CONTENTS/Resources"
+  local APP_BIN_PATH="$APP_MACOS/plugawake"
+  local APP_INFO_PLIST="$APP_CONTENTS/Info.plist"
+  local APP_ICON_PATH="$APP_RESOURCES/AppIcon.icns"
   local CONFIG_PATH="$STATE_DIR/config"
   local HASH_PATH="$STATE_DIR/source.sha256"
   local LOG_PATH="/var/log/plugawake.log"
@@ -168,6 +205,23 @@ main() {
     exit 1
   fi
 
+  TMP_DIR="$(mktemp -d /tmp/plugawake.build.XXXXXX)"
+
+  local SCRIPT_DIR=""
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+
+  local ICON_SRC=""
+  if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Assets/AppIcon.icns" ]]; then
+    ICON_SRC="$SCRIPT_DIR/Assets/AppIcon.icns"
+  else
+    local ICON_URL="https://raw.githubusercontent.com/$REPO/$REF/Assets/AppIcon.icns"
+    if /usr/bin/curl -fsSL --connect-timeout 8 --max-time 15 "$ICON_URL" -o "$TMP_DIR/AppIcon.icns" 2>/dev/null; then
+      ICON_SRC="$TMP_DIR/AppIcon.icns"
+    fi
+  fi
+
   if [[ -z "$AUTO_UPDATE_SETTING" && "$FORCE_PROMPT" == "0" && -f "$CONFIG_PATH" ]]; then
     local SAVED_VAL=""
     SAVED_VAL="$(/usr/bin/sed -n 's/^AUTO_UPDATE=\([01]\)$/\1/p' "$CONFIG_PATH" 2>/dev/null | /usr/bin/head -n 1 || true)"
@@ -177,8 +231,16 @@ main() {
   fi
 
   if [[ -z "$AUTO_UPDATE_SETTING" ]]; then
+    local DIALOG_ICON_PATH=""
+    if [[ -n "$ICON_SRC" && -f "$ICON_SRC" ]]; then
+      DIALOG_ICON_DIR="$(mktemp -d /tmp/plugawake.icon.XXXXXX)"
+      chmod 755 "$DIALOG_ICON_DIR"
+      cp "$ICON_SRC" "$DIALOG_ICON_DIR/AppIcon.icns"
+      chmod 644 "$DIALOG_ICON_DIR/AppIcon.icns"
+      DIALOG_ICON_PATH="$DIALOG_ICON_DIR/AppIcon.icns"
+    fi
     echo "Waiting for auto-update preference dialog..."
-    AUTO_UPDATE_SETTING="$(prompt_auto_update)"
+    AUTO_UPDATE_SETTING="$(prompt_auto_update "$DIALOG_ICON_PATH")"
   fi
 
   if [[ "$AUTO_UPDATE_SETTING" == "1" ]]; then
@@ -187,15 +249,9 @@ main() {
     echo "Auto-update on startup: disabled"
   fi
 
-  TMP_DIR="$(mktemp -d /tmp/plugawake.build.XXXXXX)"
-
   local SRC=""
-  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
-    local SCRIPT_DIR
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [[ -f "$SCRIPT_DIR/Sources/plugawake/main.swift" ]]; then
-      SRC="$SCRIPT_DIR/Sources/plugawake/main.swift"
-    fi
+  if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Sources/plugawake/main.swift" ]]; then
+    SRC="$SCRIPT_DIR/Sources/plugawake/main.swift"
   fi
 
   if [[ -z "$SRC" ]]; then
@@ -216,11 +272,60 @@ main() {
     -framework IOKit -framework Foundation \
     -o "$TMP_DIR/plugawake"
 
-  echo "[2/4] Installing binary and config..."
-  mkdir -p "$BIN_DIR" "$STATE_DIR"
-  chown root:wheel "$STATE_DIR"
-  chmod 755 "$STATE_DIR"
-  install -o root -g wheel -m 755 "$TMP_DIR/plugawake" "$BIN_PATH"
+  local APP_VERSION=""
+  APP_VERSION="$("$TMP_DIR/plugawake" --version 2>/dev/null | /usr/bin/awk '{print $2}' | /usr/bin/sed 's/^v//' || true)"
+  if [[ -z "$APP_VERSION" ]]; then
+    APP_VERSION="1.2.0"
+  fi
+
+  echo "[2/4] Installing app bundle, CLI symlink, and config..."
+  mkdir -p "$BIN_DIR" "$APP_MACOS" "$APP_RESOURCES"
+  chown -R root:wheel "$STATE_DIR"
+  chmod 755 "$STATE_DIR" "$APP_PATH" "$APP_CONTENTS" "$APP_MACOS" "$APP_RESOURCES"
+  install -o root -g wheel -m 755 "$TMP_DIR/plugawake" "$APP_BIN_PATH"
+
+  if [[ -n "$ICON_SRC" && -f "$ICON_SRC" ]]; then
+    install -o root -g wheel -m 644 "$ICON_SRC" "$APP_ICON_PATH"
+  fi
+
+  cat > "$APP_INFO_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>$LABEL</string>
+    <key>CFBundleName</key>
+    <string>plugawake</string>
+    <key>CFBundleDisplayName</key>
+    <string>plugawake</string>
+    <key>CFBundleExecutable</key>
+    <string>plugawake</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$APP_VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>$APP_VERSION</string>
+    <key>LSBackgroundOnly</key>
+    <true/>
+    <key>LSUIElement</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+</dict>
+</plist>
+EOF
+  chown root:wheel "$APP_INFO_PLIST"
+  chmod 644 "$APP_INFO_PLIST"
+
+  /usr/bin/codesign --force --deep --sign - "$APP_PATH" 2>/dev/null || true
+  register_app_bundle "$APP_PATH"
+
+  rm -f "$BIN_PATH" "${BIN_PATH}.new"
+  ln -s "$APP_BIN_PATH" "$BIN_PATH"
 
   cat > "$CONFIG_PATH" <<EOF
 AUTO_UPDATE=$AUTO_UPDATE_SETTING
@@ -240,9 +345,13 @@ EOF
 <dict>
     <key>Label</key>
     <string>$LABEL</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>$LABEL</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
-        <string>$BIN_PATH</string>
+        <string>$APP_BIN_PATH</string>
         <string>--log</string>
         <string>$LOG_PATH</string>
 EOF

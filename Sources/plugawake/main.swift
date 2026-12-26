@@ -4,7 +4,7 @@ import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 
-let appVersion = "1.1.0"
+let appVersion = "1.2.0"
 
 // MARK: - Logger (with 1 MiB self-rotation)
 
@@ -321,8 +321,9 @@ final class AutoUpdater {
             return
         }
 
-        let installedPath = Bundle.main.executablePath
+        let rawInstalledPath = Bundle.main.executablePath
             ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        let installedPath = URL(fileURLWithPath: rawInstalledPath).resolvingSymlinksInPath().path
         let stagedPath = "\(installedPath).new"
         let installStatus = runSync("/usr/bin/install", [
             "-o", "root", "-g", "wheel", "-m", "755",
@@ -333,6 +334,22 @@ final class AutoUpdater {
             _ = runSync("/bin/rm", ["-f", stagedPath])
             log("Auto-update: failed to replace \(installedPath); keeping current version")
             return
+        }
+
+        if let appBundleURL = findEnclosingAppBundle(for: installedPath) {
+            let versionNumber = newVersion.split(separator: " ").last.map {
+                $0.hasPrefix("v") ? String($0.dropFirst()) : String($0)
+            }
+            let infoPlistPath = appBundleURL.appendingPathComponent("Contents/Info.plist").path
+            if let v = versionNumber, !v.isEmpty, FileManager.default.fileExists(atPath: infoPlistPath) {
+                _ = runSync("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleShortVersionString \(v)", infoPlistPath])
+                _ = runSync("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleVersion \(v)", infoPlistPath])
+            }
+            _ = runSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", appBundleURL.path])
+            _ = runSync(
+                "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                ["-f", appBundleURL.path]
+            )
         }
 
         try? FileManager.default.createDirectory(atPath: config.stateDir, withIntermediateDirectories: true)
@@ -356,6 +373,17 @@ final class AutoUpdater {
             log("Auto-update: execv failed (errno=\(errno)); exiting for launchd restart")
             exit(0)
         }
+    }
+
+    private func findEnclosingAppBundle(for executablePath: String) -> URL? {
+        let exeURL = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath()
+        let macosDir = exeURL.deletingLastPathComponent()
+        guard macosDir.lastPathComponent == "MacOS" else { return nil }
+        let contentsDir = macosDir.deletingLastPathComponent()
+        guard contentsDir.lastPathComponent == "Contents" else { return nil }
+        let appURL = contentsDir.deletingLastPathComponent()
+        guard appURL.pathExtension == "app" else { return nil }
+        return appURL
     }
 }
 

@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./Assets/icon.png" width="72" height="72" alt="plugawake icon" />
+</p>
+
 # plugawake
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -10,6 +14,7 @@ Lightweight macOS `LaunchDaemon` (`Swift` + `IOKit`) that keeps your MacBook **a
 - **On Battery:** Sleeps normally to save battery. Unplugging power while the lid is closed waits for a **5s debounce** (filtering brief USB-PD negotiation blips), restores `disablesleep 0`, and runs `pmset sleepnow` so it is safe to put straight into a bag.
 - **Zero Polling (`~0%` CPU):** Pure `IOKit` event callbacks (`IOPSNotification` + `IORegisterForSystemPower`), compatible with 80% charge-limit holds, external displays, and built-in 1 MiB log rotation.
 - **Optional Startup Auto-Update:** Prompts once on first install via a native macOS dialog; if enabled, checks GitHub asynchronously on each startup (SHA-256 diff + compile + verification + in-place restart) without blocking offline boot.
+- **Auto-Start & Clean Background Identity:** Runs automatically at boot as a system `LaunchDaemon` (no menu bar or Dock icon), wrapped in a headless `plugawake.app` bundle with a custom macOS icon for the installer dialog and **System Settings → General → Login Items & Extensions**.
 
 ## Requirements
 
