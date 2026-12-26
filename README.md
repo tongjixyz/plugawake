@@ -1,38 +1,39 @@
 <p align="left">
-  <img src="./Assets/icon.png" width="72" height="72" alt="plugawake icon" />
+  <img src="./Assets/icon.png" width="72" height="72" alt="plugawake" />
 </p>
 
 # plugawake
 
 **English** | [简体中文](./README.zh-CN.md)
 
-Lightweight macOS `LaunchDaemon` (`Swift` + `IOKit`) that keeps your MacBook **awake on AC power**—even with the lid closed and no monitor attached, or when plugged in **while already asleep**—while sleeping normally on battery.
+A lightweight macOS `LaunchDaemon` written in Swift and IOKit. Keeps your MacBook awake while connected to AC power (including with the lid closed) and lets it sleep normally on battery.
 
-## What It Does
+## Features
 
-- **On AC Power:** Prevents clamshell & system sleep (`disablesleep 1` + `PreventSystemSleep`). Plugging AC or a USB-C PD monitor into a closed, sleeping MacBook automatically wakes it into `FullWake` so Wi-Fi, VPNs (Tailscale / WireGuard), and remote tools stay online.
-- **On Battery:** Sleeps normally to save battery. Unplugging power while the lid is closed waits for a **5s debounce** (filtering brief USB-PD negotiation blips), restores `disablesleep 0`, and runs `pmset sleepnow` so it is safe to put straight into a bag.
-- **Zero Polling (`~0%` CPU):** Pure `IOKit` event callbacks (`IOPSNotification` + `IORegisterForSystemPower`), compatible with 80% charge-limit holds, external displays, and built-in 1 MiB log rotation.
-- **Prebuilt Universal Binary & Optional Auto-Update:** Built automatically on GitHub Actions as a Universal (`arm64` + `x86_64`) macOS 12.0+ binary—fast ~1–2s install with **no Xcode Command Line Tools required**. If auto-update is enabled, checks GitHub Releases asynchronously on startup (SHA-256 verification + in-place restart).
-- **Least-Privilege Runtime:** Runs as a dedicated hidden non-login service account (`_plugawake`, shell `/usr/bin/false`, home `/var/empty`) instead of `root`, with `/private/etc/sudoers.d/plugawake` strictly allowing only the 3 exact `pmset` commands needed (`disablesleep 0`, `disablesleep 1`, `sleepnow`). When auto-update is disabled, `plugawake.app` stays `root`-owned (read-only to the daemon).
-- **Auto-Start & Clean Background Identity:** Runs automatically at boot as a system `LaunchDaemon` (no menu bar or Dock icon), wrapped in a headless `plugawake.app` bundle with a custom macOS icon for the setup dialog and **System Settings → General → Login Items & Extensions**.
+- **Stay awake on AC power:** Enables `disablesleep 1` and holds a `PreventSystemSleep` assertion whenever an AC adapter or USB-C PD display is connected. Plugging in power while already asleep with the lid closed promotes the Mac to `FullWake` so Wi-Fi, VPNs, and remote access stay available.
+- **Sleep normally on battery:** Waits 5 seconds after unplugging (to filter brief USB-PD renegotiation drops), restores `disablesleep 0`, and runs `pmset sleepnow` if the lid is closed.
+- **Event-driven:** Uses `IOKit` callbacks (`IOPSNotification` and `IORegisterForSystemPower`) without polling. Works with 80% battery charge limits and external displays, with 1 MiB log rotation.
+- **Least privilege:** Runs under a dedicated hidden non-login user (`_plugawake`) instead of `root`, with `/private/etc/sudoers.d/plugawake` restricted to `pmset -a disablesleep 0`, `pmset -a disablesleep 1`, and `pmset sleepnow`.
+- **Optional auto-update:** Can be enabled during setup to check GitHub Releases on startup (SHA-256 verified, in-place restart). When disabled, `plugawake.app` stays owned by `root` (read-only to the daemon).
 
 ## Requirements
 
-- macOS 12.0+ (Apple Silicon & Intel)
+- macOS 12.0 or later (Apple Silicon & Intel; uses prebuilt Universal binaries from GitHub Releases, no Xcode Command Line Tools needed)
 
-## Usage
-
-### Install / Configure Auto-Update / Uninstall (One Command)
+## Install & Manage
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/plugawake.sh | sudo bash
 ```
 
-- **First run (not installed):** Opens a native macOS dialog (or terminal menu over SSH) to install `plugawake` and choose whether to enable automatic updates on startup.
-- **Re-run anytime (already installed):** Automatically detects your current version & auto-update setting, letting you **update / toggle auto-update** or **cleanly uninstall** with zero residue (restores `pmset -a disablesleep 0` and removes the `_plugawake` account, sudoers rule, app bundle, plist, and logs).
+Use the same command to install, update, change the auto-update setting, or uninstall:
 
-### Check Status & Logs
+- **Not installed:** Downloads the prebuilt Universal binary, asks whether to enable startup auto-update, and registers the `LaunchDaemon` (starts at boot, no menu bar or Dock icon).
+- **Already installed:** Shows the current version and auto-update state, allowing you to update/reconfigure or uninstall cleanly (removes all files, the `_plugawake` account, and restores `pmset -a disablesleep 0`).
+
+Falls back to a terminal menu automatically in headless/SSH sessions.
+
+## Status & Logs
 
 ```bash
 /usr/local/libexec/plugawake --status
@@ -41,10 +42,10 @@ tail -f /var/log/plugawake/plugawake.log
 
 ## Notes
 
-- **Display Sleep & Lock Screen:** `plugawake` only prevents **system sleep** (`PreventSystemSleep` + `disablesleep 1` on AC)—it does **not** prevent display sleep, screen savers, or lock-screen timers. On battery, all native macOS sleep timers work normally.
-- While on AC (`SleepDisabled=1`), ** → Sleep** is disabled; use **Lock Screen (`⌃⌘Q`)** to turn off displays, or unplug AC to sleep.
-- Avoid running another clamshell `disablesleep` utility (such as Amphetamine Closed-Display Mode or NoSleep) at the same time, as they can overwrite each other's `disablesleep` state.
-- After a **cold shutdown/reboot** with FileVault enabled, macOS requires one local disk unlock before any `LaunchDaemon` starts (normal sleep/lock is unaffected).
+- Only system sleep is prevented while on AC power. Display sleep, screen savers, and lock-screen timers follow your macOS settings; battery sleep works normally once unplugged.
+- While `SleepDisabled=1` is active on AC power, ** → Sleep** will not put the Mac to sleep. Use **Lock Screen (`⌃⌘Q`)** to turn off the display, or unplug power to sleep.
+- Avoid running other tools that modify `disablesleep` (such as Amphetamine Closed-Display Mode or NoSleep) at the same time.
+- With FileVault enabled, macOS requires a local disk unlock after a cold boot or reboot before any `LaunchDaemon` can start.
 
 ## License
 

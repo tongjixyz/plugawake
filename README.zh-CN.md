@@ -1,51 +1,52 @@
 <p align="left">
-  <img src="./Assets/icon.png" width="72" height="72" alt="plugawake 图标" />
+  <img src="./Assets/icon.png" width="72" height="72" alt="plugawake" />
 </p>
 
 # plugawake
 
 [English](./README.md) | **简体中文**
 
-基于 `Swift` + `IOKit` 的轻量级 macOS 系统守护进程（`LaunchDaemon`）：**不插电合盖正常休眠省电；接通电源后不休眠，已合盖休眠的也会在插电瞬间自动唤醒并保持网络在线**。
+一个轻量级的 macOS 后台守护进程（`LaunchDaemon`），使用 `Swift` 和 `IOKit` 编写。接通电源时阻止合盖与系统休眠，拔掉电源切回电池后恢复正常休眠。
 
-## 核心逻辑
+## 功能
 
-- **接通电源（AC / Type-C 供电显示器）：** 开启 `disablesleep 1` + `PreventSystemSleep` 拦截合盖休眠。即使在合盖休眠状态下插上电源，也会自动转为完全唤醒（`FullWake`），保证 Wi-Fi、Tailscale/VPN 与远程服务持续在线。
-- **使用电池：** 正常休眠省电。合盖状态下拔掉电源，经过 **5 秒防抖**（过滤 USB-PD 握手抖动）后自动恢复 `disablesleep 0` 并触发 `pmset sleepnow` 立即休眠，直接装包不发热。
-- **零轮询（`~0%` CPU）：** 纯 `IOKit` 事件回调驱动，兼容 80% 充电上限与外接显示器，日志满 `1 MiB` 自动轮转。
-- **云端预编译通用包与可选自动更新：** 由 GitHub Actions 自动构建 `arm64 + x86_64` Universal 预编译包，**无需安装 Xcode Command Line Tools，也无需本机编译**，约 1–2 秒极速完成安装。开启自动更新后，每次启动异步校验 GitHub Releases SHA-256 并原地无缝升级（断网不阻塞启动）。
-- **最小权限运行：** 守护进程以独立的隐藏无登录系统账号 `_plugawake`（`/usr/bin/false`、`/var/empty`）运行而非 `root`，无法读取 `root` 或个人用户文件；通过 `/private/etc/sudoers.d/plugawake` 仅精确放行 3 条 `pmset` 命令（`disablesleep 0`、`disablesleep 1`、`sleepnow`，无通配符）。关闭自动更新时 `plugawake.app` 归属 `root`（对守护进程只读）。
-- **开机自启与后台图标：** 作为系统级 `LaunchDaemon` 开机自动启动（不在菜单栏或程序坞驻留图标），封装为无界面 `plugawake.app` Bundle 并内嵌自定义 macOS 图标，供安装弹窗及「系统设置 → 通用 → 登录项与扩展」识别。
+- **插电保持唤醒：** 接通电源（电源适配器或支持供电的 Type-C 显示器）后，开启 `disablesleep 1` 并持有 `PreventSystemSleep` 断言。即使在已合盖休眠状态下插电，也会自动唤醒至 `FullWake`，保持网络和远程服务在线。
+- **拔电正常休眠：** 拔掉电源后等待 5 秒防抖（避免 USB-PD 握手瞬断误触发），随后恢复 `disablesleep 0`；若此时处于合盖状态，则执行 `pmset sleepnow` 立即休眠。
+- **事件驱动：** 基于 `IOKit` 的电源与系统休眠回调（`IOPSNotification`、`IORegisterForSystemPower`），无需定时轮询；兼容电池 80% 充电上限与外接显示器，日志文件满 `1 MiB` 自动轮转。
+- **最小权限运行：** 守护进程以隐藏的无登录系统账号 `_plugawake` 运行，仅通过 `/private/etc/sudoers.d/plugawake` 放行 `pmset -a disablesleep 0`、`pmset -a disablesleep 1` 和 `pmset sleepnow` 三条命令。
+- **自动更新（可选）：** 安装时可选择是否在每次启动时检查 GitHub Releases 预编译通用包（SHA-256 校验后原地重启更新）。关闭自动更新时，`plugawake.app` 对守护进程只读。
 
-## 环境要求
+## 系统要求
 
-- macOS 12.0+（Apple Silicon 及 Intel，无需安装 Xcode Command Line Tools）
+- macOS 12.0 及以上（支持 Apple Silicon 与 Intel，使用 GitHub Releases 预编译通用包，无需安装 Xcode Command Line Tools）
 
-## 使用方法
-
-### 安装 / 更改自动更新 / 彻底卸载（一条命令搞定）
+## 安装与管理
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/plugawake.sh | sudo bash
 ```
 
-- **首次运行（未安装）：** 弹出 macOS 原生窗口（SSH 环境下自动降级为终端菜单），可直接安装并选择是否开启「每次启动自动更新」。
-- **再次运行（已安装）：** 自动识别当前版本与自动更新状态，可一键选择 **「更新 / 更改自动更新」** 或 **「彻底卸载」**（卸载会清理 `_plugawake` 系统账号、sudoers 规则、App Bundle、plist、日志，并恢复 `pmset -a disablesleep 0` 且自动校验零残留）。
+同一条命令用于安装、更新、修改自动更新设置和卸载：
 
-### 查看状态与日志
+- **未安装时：** 下载预编译包并询问是否开启启动自动更新，随后安装为系统级 `LaunchDaemon` 并开机自启（不在菜单栏或程序坞显示图标）。
+- **已安装时：** 自动读取当前版本和配置，可选择更新/修改自动更新开关，或卸载（停止服务、删除相关文件与 `_plugawake` 账号，并恢复 `pmset -a disablesleep 0`）。
+
+无图形界面的 SSH 环境会自动切换为终端菜单。
+
+## 状态与日志
 
 ```bash
 /usr/local/libexec/plugawake --status
 tail -f /var/log/plugawake/plugawake.log
 ```
 
-## 注意事项
+## 说明
 
-- **与系统息屏/锁屏/休眠设置的关系：** 插电期间仅阻止**整机系统休眠**，不影响系统自带的**自动关闭显示器（息屏）、屏保与锁屏密码计时**；拔电切回电池后自动恢复 `disablesleep 0`，所有电池休眠/息屏规则均按系统原设置生效。
-- 插电期间（`SleepDisabled=1`）系统菜单 ** → 睡眠** 不会休眠；离开请用 `⌃⌘Q` 锁屏熄屏，或拔电休眠。
-- 请避免与其他会修改 `disablesleep` 的合盖防休眠工具（如 Amphetamine 合盖模式、NoSleep）同时开启，以免互相覆盖状态。
-- 开启 FileVault 时若经历**冷关机/重启**，需本机解锁磁盘一次后后台服务才会启动（日常休眠与锁屏不受影响）。
+- 插电时仅阻止整机系统休眠，不影响系统自带的息屏、屏保和锁屏设置；拔电后恢复默认电池休眠规则。
+- 插电期间（`SleepDisabled=1`），菜单栏的 ** → 睡眠** 会失效。需要锁屏熄屏请使用 `⌃⌘Q`，需要休眠请拔掉电源。
+- 不要与其他会修改 `disablesleep` 的工具（如 Amphetamine 合盖模式、NoSleep）同时使用，以免状态互相覆盖。
+- 开启 FileVault 后，冷开机或重启需要先在本机解锁磁盘，后台服务才会启动（日常锁屏和休眠不受影响）。
 
-## 开源协议
+## 协议
 
 [MIT](./LICENSE)
