@@ -8,6 +8,7 @@ main() {
   local BIN_PATH="$BIN_DIR/plugawake"
   local LABEL="com.local.plugawake"
   local PLIST_PATH="/Library/LaunchDaemons/$LABEL.plist"
+  local STATE_DIR="/Library/Application Support/plugawake"
   local LOG_PATH="/var/log/plugawake.log"
   local ERR_LOG_PATH="/var/log/plugawake.err.log"
 
@@ -25,14 +26,15 @@ main() {
   launchctl remove "$LABEL" 2>/dev/null || true
   pkill -x plugawake 2>/dev/null || true
 
-  echo "[2/4] Removing binary, LaunchDaemon plist, logs, and temp files..."
+  echo "[2/4] Removing binary, config, LaunchDaemon plist, logs, and temp files..."
   rm -f \
     "$PLIST_PATH" \
     "$BIN_PATH" \
+    "${BIN_PATH}.new" \
     "$LOG_PATH" \
     "${LOG_PATH}.1" \
     "$ERR_LOG_PATH"
-  rm -rf /tmp/plugawake.build.* 2>/dev/null || true
+  rm -rf "$STATE_DIR" /tmp/plugawake.build.* /tmp/plugawake.update.* 2>/dev/null || true
   rmdir "$BIN_DIR" 2>/dev/null || true
 
   echo "[3/4] Restoring default macOS sleep settings..."
@@ -40,7 +42,7 @@ main() {
 
   echo "[4/4] Verifying clean removal..."
   local RESIDUE=0
-  for f in "$PLIST_PATH" "$BIN_PATH" "$LOG_PATH" "${LOG_PATH}.1" "$ERR_LOG_PATH"; do
+  for f in "$PLIST_PATH" "$BIN_PATH" "${BIN_PATH}.new" "$STATE_DIR" "$LOG_PATH" "${LOG_PATH}.1" "$ERR_LOG_PATH"; do
     if [[ -e "$f" ]]; then
       echo "Warning: remaining file: $f" >&2
       RESIDUE=1

@@ -9,6 +9,7 @@
 - **接通电源（AC / Type-C 供电显示器）：** 开启 `disablesleep 1` + `PreventSystemSleep` 拦截合盖休眠。即使在合盖休眠状态下插上电源，也会自动转为完全唤醒（`FullWake`），保证 Wi-Fi、Tailscale/VPN 与远程服务持续在线。
 - **使用电池：** 正常休眠省电。合盖状态下拔掉电源，经过 **5 秒防抖**（过滤 USB-PD 握手抖动）后自动恢复 `disablesleep 0` 并触发 `pmset sleepnow` 立即休眠，直接装包不发热。
 - **零轮询（`~0%` CPU）：** 纯 `IOKit` 事件回调驱动，兼容 80% 充电上限与外接显示器，日志满 `1 MiB` 自动轮转。
+- **可选启动自动更新：** 首次安装时弹出 macOS 原生对话框询问是否开启；选择「是」后，每次启动守护进程都会异步检查 GitHub 源码 SHA-256 变更，自动编译校验并原地无缝重启（断网不阻塞启动）。
 
 ## 环境要求
 
@@ -23,7 +24,11 @@
 curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/install.sh | sudo bash
 ```
 
-*（可选自定义拔电防抖秒数：`curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/install.sh | sudo env DEBOUNCE_SECONDS=8 bash`）*
+首次安装时会弹出 macOS 原生窗口询问是否开启「每次启动自动更新」（无图形界面的 SSH 环境会自动降级为终端提问），选择会保存在 `/Library/Application Support/plugawake/config`，后续重装不再重复弹窗。如需重新修改自动更新开关，可运行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/install.sh | sudo bash -s -- --prompt-auto-update
+```
 
 ### 查看状态与日志
 
@@ -42,7 +47,9 @@ curl -fsSL https://raw.githubusercontent.com/tongjixyz/plugawake/main/uninstall.
 
 ## 注意事项
 
+- **与系统息屏/锁屏/休眠设置的关系：** 插电期间仅阻止**整机系统休眠**，不影响系统自带的**自动关闭显示器（息屏）、屏保与锁屏密码计时**；拔电切回电池后自动恢复 `disablesleep 0`，所有电池休眠/息屏规则均按系统原设置生效。
 - 插电期间（`SleepDisabled=1`）系统菜单 ** → 睡眠** 不会休眠；离开请用 `⌃⌘Q` 锁屏熄屏，或拔电休眠。
+- 请避免与其他会修改 `disablesleep` 的合盖防休眠工具（如 Amphetamine 合盖模式、NoSleep）同时开启，以免互相覆盖状态。
 - 开启 FileVault 时若经历**冷关机/重启**，需本机解锁磁盘一次后后台服务才会启动（日常休眠与锁屏不受影响）。
 
 ## 开源协议

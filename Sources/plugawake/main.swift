@@ -4,7 +4,7 @@ import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 
-let appVersion = "1.0.0"
+let appVersion = "1.1.0"
 
 // MARK: - Logger (with 1 MiB self-rotation)
 
@@ -193,6 +193,172 @@ func runBackground(_ launchPath: String, _ arguments: [String]) {
     }
 }
 
+func runCapture(_ launchPath: String, _ arguments: [String]) -> (status: Int32, output: String) {
+    let task = Process()
+    let pipe = Pipe()
+    task.executableURL = URL(fileURLWithPath: launchPath)
+    task.arguments = arguments
+    task.environment = safeEnvironment
+    task.standardOutput = pipe
+    task.standardError = FileHandle.nullDevice
+    do {
+        try task.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return (task.terminationStatus, text)
+    } catch {
+        log("Failed to execute \(launchPath) \(arguments.joined(separator: " ")): \(error)")
+        return (-1, "")
+    }
+}
+
+// MARK: - Startup Auto-Updater
+
+struct AutoUpdateConfig {
+    let enabled: Bool
+    let repo: String
+    let ref: String
+    let stateDir: String
+}
+
+final class AutoUpdater {
+    private let config: AutoUpdateConfig
+    private let prepareForExec: () -> Void
+
+    init(config: AutoUpdateConfig, prepareForExec: @escaping () -> Void) {
+        self.config = config
+        self.prepareForExec = prepareForExec
+    }
+
+    func scheduleStartupCheck() {
+        guard config.enabled else { return }
+        if ProcessInfo.processInfo.environment["PLUGAWAKE_SKIP_UPDATE"] == "1" {
+            log("Auto-update: skipped (just restarted after update)")
+            return
+        }
+        // Delay briefly so networking/DNS is ready after boot without blocking power protection.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            self?.runCheck(attempt: 1)
+        }
+    }
+
+    private func runCheck(attempt: Int) {
+        let url = "https://raw.githubusercontent.com/\(config.repo)/\(config.ref)/Sources/plugawake/main.swift"
+        let tempDir = URL(fileURLWithPath: "/tmp")
+            .appendingPathComponent("plugawake.update.\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } catch {
+            log("Auto-update: failed to create temp directory: \(error)")
+            return
+        }
+
+        var shouldCleanupTempDir = true
+        defer {
+            if shouldCleanupTempDir {
+                try? FileManager.default.removeItem(at: tempDir)
+            }
+        }
+
+        let srcPath = tempDir.appendingPathComponent("main.swift").path
+        let dlStatus = runSync("/usr/bin/curl", [
+            "-fsSL",
+            "--connect-timeout", "8",
+            "--max-time", "20",
+            url,
+            "-o", srcPath
+        ])
+        if dlStatus != 0 {
+            if attempt == 1 {
+                log("Auto-update: fetch failed (exit=\(dlStatus)), retrying in 15s...")
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0) { [weak self] in
+                    self?.runCheck(attempt: 2)
+                }
+            } else {
+                log("Auto-update: fetch failed (exit=\(dlStatus)); continuing with current version")
+            }
+            return
+        }
+
+        let shaResult = runCapture("/usr/bin/shasum", ["-a", "256", srcPath])
+        guard shaResult.status == 0,
+              let remoteHash = shaResult.output.split(separator: " ").first.map(String.init),
+              remoteHash.count == 64 else {
+            log("Auto-update: failed to compute SHA-256 of downloaded source")
+            return
+        }
+
+        let hashFileURL = URL(fileURLWithPath: config.stateDir).appendingPathComponent("source.sha256")
+        let currentHash = (try? String(contentsOf: hashFileURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if currentHash == remoteHash {
+            log("Auto-update: already up to date (\(String(remoteHash.prefix(12))))")
+            return
+        }
+
+        log("Auto-update: update found (\(String(remoteHash.prefix(12)))), compiling...")
+        let moduleCachePath = tempDir.appendingPathComponent("ModuleCache").path
+        let builtBinPath = tempDir.appendingPathComponent("plugawake").path
+        let compileStatus = runSync("/usr/bin/swiftc", [
+            "-O",
+            "-module-cache-path", moduleCachePath,
+            srcPath,
+            "-framework", "IOKit",
+            "-framework", "Foundation",
+            "-o", builtBinPath
+        ])
+        guard compileStatus == 0 else {
+            log("Auto-update: compilation failed (exit=\(compileStatus)); keeping current version")
+            return
+        }
+
+        let verify = runCapture(builtBinPath, ["--version"])
+        let newVersion = verify.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard verify.status == 0, !newVersion.isEmpty else {
+            log("Auto-update: compiled binary failed verification; aborting update")
+            return
+        }
+
+        let installedPath = Bundle.main.executablePath
+            ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        let stagedPath = "\(installedPath).new"
+        let installStatus = runSync("/usr/bin/install", [
+            "-o", "root", "-g", "wheel", "-m", "755",
+            builtBinPath, stagedPath
+        ])
+        guard installStatus == 0,
+              runSync("/bin/mv", ["-f", stagedPath, installedPath]) == 0 else {
+            _ = runSync("/bin/rm", ["-f", stagedPath])
+            log("Auto-update: failed to replace \(installedPath); keeping current version")
+            return
+        }
+
+        try? FileManager.default.createDirectory(atPath: config.stateDir, withIntermediateDirectories: true)
+        try? "\(remoteHash)\n".write(to: hashFileURL, atomically: true, encoding: .utf8)
+        _ = runSync("/usr/sbin/chown", ["root:wheel", hashFileURL.path])
+        _ = runSync("/bin/chmod", ["644", hashFileURL.path])
+
+        // Explicitly remove tempDir before execv since defer does not run when execv succeeds.
+        shouldCleanupTempDir = false
+        try? FileManager.default.removeItem(at: tempDir)
+
+        log("Auto-update: updated to \(newVersion) (\(String(remoteHash.prefix(12)))), restarting in place...")
+        DispatchQueue.main.async { [weak self] in
+            self?.prepareForExec()
+            _ = setenv("PLUGAWAKE_SKIP_UPDATE", "1", 1)
+            let argv: [UnsafeMutablePointer<CChar>?] = CommandLine.arguments.map { strdup($0) } + [nil]
+            execv(installedPath, argv)
+            for ptr in argv {
+                if let p = ptr { free(p) }
+            }
+            log("Auto-update: execv failed (errno=\(errno)); exiting for launchd restart")
+            exit(0)
+        }
+    }
+}
+
 // MARK: - Power Controller
 
 final class PowerController {
@@ -207,15 +373,17 @@ final class PowerController {
     private var notifyPortRef: IONotificationPortRef? = nil
     private var signalSources: [DispatchSourceSignal] = []
 
-    private let batteryDebounceSeconds: TimeInterval
+    private let batteryDebounceSeconds: TimeInterval = 5.0
+    private let autoUpdateConfig: AutoUpdateConfig
+    private var autoUpdater: AutoUpdater? = nil
 
-    init(batteryDebounceSeconds: TimeInterval) {
-        self.batteryDebounceSeconds = batteryDebounceSeconds
+    init(autoUpdateConfig: AutoUpdateConfig) {
+        self.autoUpdateConfig = autoUpdateConfig
     }
 
     func start() {
         let snap = readPowerSnapshot()
-        log("Starting plugawake v\(appVersion) (onAC=\(snap.onAC), watts=\(snap.adapterWatts.map(String.init) ?? "n/a"), battery=\(snap.batteryPercent.map { "\($0)%" } ?? "n/a"), lidClosed=\(snap.lidClosed), debounce=\(batteryDebounceSeconds)s)")
+        log("Starting plugawake v\(appVersion) (onAC=\(snap.onAC), watts=\(snap.adapterWatts.map(String.init) ?? "n/a"), battery=\(snap.batteryPercent.map { "\($0)%" } ?? "n/a"), lidClosed=\(snap.lidClosed), debounce=\(batteryDebounceSeconds)s, autoUpdate=\(autoUpdateConfig.enabled))")
         if snap.shouldStayAwake {
             enableACKeepAwake(promoteWake: false, forceSync: true, reason: "startup")
         } else {
@@ -226,6 +394,20 @@ final class PowerController {
         registerPowerSourceNotifications()
         registerSystemPowerNotifications()
         registerSignalHandlers()
+
+        if autoUpdateConfig.enabled {
+            let updater = AutoUpdater(config: autoUpdateConfig) { [weak self] in
+                self?.prepareForUpdateRestart()
+            }
+            self.autoUpdater = updater
+            updater.scheduleStartupCheck()
+        }
+    }
+
+    private func prepareForUpdateRestart() {
+        batteryDebounceTimer?.invalidate()
+        batteryDebounceTimer = nil
+        cancelWakeRecheckTimers()
     }
 
     // MARK: - IOKit Assertions & pmset
@@ -477,6 +659,35 @@ final class PowerController {
 
 // MARK: - CLI Argument Parsing
 
+func isSafeRepo(_ value: String) -> Bool {
+    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-/")
+    let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+    return parts.count == 2
+        && !parts[0].isEmpty
+        && !parts[1].isEmpty
+        && !value.contains("..")
+        && value.unicodeScalars.allSatisfy { allowed.contains($0) }
+}
+
+func isSafeRef(_ value: String) -> Bool {
+    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-/")
+    return !value.isEmpty
+        && !value.hasPrefix("/")
+        && !value.contains("..")
+        && value.unicodeScalars.allSatisfy { allowed.contains($0) }
+}
+
+func readAutoUpdateConfigState(stateDir: String) -> String? {
+    let configURL = URL(fileURLWithPath: stateDir).appendingPathComponent("config")
+    guard let content = try? String(contentsOf: configURL, encoding: .utf8) else { return nil }
+    for rawLine in content.components(separatedBy: .newlines) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        if line == "AUTO_UPDATE=1" { return "true" }
+        if line == "AUTO_UPDATE=0" { return "false" }
+    }
+    return nil
+}
+
 func printHelp() {
     print("""
     plugawake v\(appVersion)
@@ -487,22 +698,30 @@ func printHelp() {
 
     OPTIONS:
       --status, --check      Print current power, lid, and SleepDisabled status and exit
-      --debounce <seconds>   Debounce delay before restoring battery sleep (default: 5.0, range: 0..300)
       --log <path>           Append logs to file with 1 MiB auto-rotation (defaults to stdout)
+      --auto-update          Check and pull updates from GitHub automatically on startup
+      --repo <owner/name>    GitHub repository for auto-update (default: tongjixyz/plugawake)
+      --ref <branch/tag>     Git ref for auto-update (default: main)
+      --state-dir <path>     State directory for config & source hash (default: /Library/Application Support/plugawake)
       --version, -v          Print version and exit
       --help, -h             Show this help message and exit
     """)
 }
 
-func printStatus() {
+func printStatus(stateDir: String) {
     let snap = readPowerSnapshot()
     let wattsText = snap.adapterWatts.map { "\($0)W" } ?? "none"
     let battText = snap.batteryPercent.map { "\($0)%" } ?? "n/a"
-    print("onAC=\(snap.onAC) adapter=\(wattsText) battery=\(battText) charging=\(snap.isCharging) lidClosed=\(snap.lidClosed) sleepDisabled=\(snap.kernelSleepDisabled)")
+    let autoUpdateSuffix = readAutoUpdateConfigState(stateDir: stateDir).map { " autoUpdate=\($0)" } ?? ""
+    print("onAC=\(snap.onAC) adapter=\(wattsText) battery=\(battText) charging=\(snap.isCharging) lidClosed=\(snap.lidClosed) sleepDisabled=\(snap.kernelSleepDisabled)\(autoUpdateSuffix)")
 }
 
-var debounceSeconds: TimeInterval = 5.0
 var logPath: String? = nil
+var autoUpdateEnabled = false
+var updateRepo = "tongjixyz/plugawake"
+var updateRef = "main"
+var stateDir = "/Library/Application Support/plugawake"
+var shouldPrintStatus = false
 
 var idx = 1
 let args = CommandLine.arguments
@@ -516,21 +735,36 @@ while idx < args.count {
         print("plugawake v\(appVersion)")
         exit(0)
     case "--status", "--check":
-        printStatus()
-        exit(0)
-    case "--debounce":
-        guard idx + 1 < args.count, let val = Double(args[idx + 1]), val >= 0, val <= 300 else {
-            FileHandle.standardError.write(Data("Error: --debounce requires a number between 0 and 300.\n".utf8))
-            exit(2)
-        }
-        debounceSeconds = val
-        idx += 1
+        shouldPrintStatus = true
     case "--log":
         guard idx + 1 < args.count, !args[idx + 1].isEmpty else {
             FileHandle.standardError.write(Data("Error: --log requires a file path.\n".utf8))
             exit(2)
         }
         logPath = args[idx + 1]
+        idx += 1
+    case "--auto-update":
+        autoUpdateEnabled = true
+    case "--repo":
+        guard idx + 1 < args.count, isSafeRepo(args[idx + 1]) else {
+            FileHandle.standardError.write(Data("Error: --repo requires a valid owner/name.\n".utf8))
+            exit(2)
+        }
+        updateRepo = args[idx + 1]
+        idx += 1
+    case "--ref":
+        guard idx + 1 < args.count, isSafeRef(args[idx + 1]) else {
+            FileHandle.standardError.write(Data("Error: --ref requires a valid branch, tag, or commit.\n".utf8))
+            exit(2)
+        }
+        updateRef = args[idx + 1]
+        idx += 1
+    case "--state-dir":
+        guard idx + 1 < args.count, !args[idx + 1].isEmpty else {
+            FileHandle.standardError.write(Data("Error: --state-dir requires a directory path.\n".utf8))
+            exit(2)
+        }
+        stateDir = args[idx + 1]
         idx += 1
     default:
         FileHandle.standardError.write(Data("Unknown argument: \(arg). Use --help for usage.\n".utf8))
@@ -539,7 +773,18 @@ while idx < args.count {
     idx += 1
 }
 
+if shouldPrintStatus {
+    printStatus(stateDir: stateDir)
+    exit(0)
+}
+
 Logger.shared.configure(filePath: logPath)
-let controller = PowerController(batteryDebounceSeconds: debounceSeconds)
+let updateConfig = AutoUpdateConfig(
+    enabled: autoUpdateEnabled,
+    repo: updateRepo,
+    ref: updateRef,
+    stateDir: stateDir
+)
+let controller = PowerController(autoUpdateConfig: updateConfig)
 controller.start()
 CFRunLoopRun()
